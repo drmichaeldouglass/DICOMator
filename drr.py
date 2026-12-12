@@ -8,7 +8,11 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
-from .constants import resolve_positive_voxel_size, validate_dicom_pixel_size, validate_numeric_array
+from .constants import (
+    DRR_RAYS_PER_CHUNK, DRR_SAMPLE_BLOCK, estimate_peak_memory_bytes_for_props,
+    resolve_export_outputs, resolve_positive_voxel_size, validate_dicom_pixel_size, validate_numeric_array,
+)
+from .utils import get_float_prop
 
 ProgressCallback = Optional[Callable[[int, int], None]]
 DRRResult = tuple[np.ndarray, dict[str, object]]
@@ -38,6 +42,14 @@ def resolve_drr_detector_size(scene: bpy.types.Scene, resolution_scale: float = 
     width = max(1, int(round(render_width * scale)))
     height = max(1, int(round(render_height * scale)))
     return width, height
+
+
+def estimate_export_memory(total_voxels: int, props, scene: bpy.types.Scene) -> int:
+    """Use the actual render dimensions for both sidebar and export checks."""
+    detector = None
+    if resolve_export_outputs(props)["drr"] and hasattr(scene, "render"):
+        detector = resolve_drr_detector_size(scene, get_float_prop(props, "drr_resolution_scale", 1.0))
+    return estimate_peak_memory_bytes_for_props(total_voxels, props, detector_size=detector)
 
 
 def _camera_frame_corners(scene: bpy.types.Scene, camera_obj: bpy.types.Object) -> tuple[Vector, Vector, Vector, Vector]:
@@ -279,9 +291,9 @@ def generate_drr_from_hu_volume_iter(
     )
 
     line_integrals = np.zeros((detector_height, detector_width), dtype=np.float32)
-    rays_per_chunk_target = 4096
+    rays_per_chunk_target = DRR_RAYS_PER_CHUNK
     rows_per_chunk = max(1, min(detector_height, rays_per_chunk_target // max(1, detector_width)))
-    sample_block = 256
+    sample_block = DRR_SAMPLE_BLOCK
 
     pixel_u = (np.arange(detector_width, dtype=np.float32) + 0.5) / float(detector_width)
 

@@ -18,10 +18,10 @@ from .constants import (
     UI_FEATURE_RT_DOSE,
     UI_MODE_LABELS,
     ensure_pydicom_available,
-    estimate_peak_memory_bytes_for_props,
     export_outputs_selectable,
     four_d_export_enabled,
     get_pydicom_error,
+    get_material_intensity,
     grid_limits_exceeded,
     oversized_grids_allowed,
     resolve_export_outputs,
@@ -29,7 +29,7 @@ from .constants import (
     ui_feature_visible,
     ui_mode_of,
 )
-from .drr import drr_camera_error, resolve_drr_detector_size
+from .drr import drr_camera_error, estimate_export_memory, resolve_drr_detector_size
 from .utils import get_float_prop, get_str_prop, resolve_output_directory
 
 
@@ -241,7 +241,7 @@ def _draw_export_action(layout: bpy.types.UILayout, context: Context) -> None:
     # Transformed bounding-box corners can overestimate a rotated mesh.
     # Only the operator measures actual vertices on the requested frames.
     if estimate is not None and grid_limits_exceeded(
-        *estimate[:3], estimate_peak_memory_bytes_for_props(estimate[3], props)
+        *estimate[:3], estimate_export_memory(estimate[3], props, context.scene)
     ):
         if oversized_grids_allowed(props):
             layout.label(text="Oversized grid allowed", icon='ERROR')
@@ -336,7 +336,7 @@ class VIEW3D_PT_dicomator_selection_info(Panel):
             col.label(text=f"Est. Grid: {est_width} x {est_height} x {est_depth}")
             col.label(text=f"Total Voxels: {total_voxels:,}")
 
-            memory_bytes = estimate_peak_memory_bytes_for_props(total_voxels, props)
+            memory_bytes = estimate_export_memory(total_voxels, props, context.scene)
             memory_mb = memory_bytes / (1024 * 1024)
             col.label(text=f"Conservative Peak Memory: {memory_mb:.1f} MB")
 
@@ -402,7 +402,13 @@ class VIEW3D_PT_dicomator_per_object_hu(Panel):
             if obj_type == "CT":
                 row = col.row(align=True)
                 row.prop(obj, "dicomator_material", text="Material")
-                row.prop(obj, "dicomator_hu", text="HU")
+                modality = getattr(props, "imaging_modality", "CT")
+                preset = get_material_intensity(obj.dicomator_material, modality)
+                label = "Signal" if modality in MRI_MODALITIES else "HU"
+                if preset is None:
+                    row.prop(obj, "dicomator_hu", text=label)
+                else:
+                    row.label(text=f"{label}: {preset:g}")
                 if show_priority:
                     col.prop(obj, "dicomator_priority", text="Overlap Priority")
                 elif getattr(obj, "dicomator_priority", 0):

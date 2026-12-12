@@ -522,6 +522,69 @@ def _loop_bounds_filled_region(
     return False if agreeing_pairs else None
 
 
+def _triangulate_intersections(loops: list):
+    """Return a planar subdivision only when the input constraints intersect."""
+    from mathutils import Vector
+    from mathutils.geometry import delaunay_2d_cdt
+
+    points = []
+    edges = []
+    for loop in loops:
+        start = len(points)
+        points.extend(Vector((x, y)) for x, y, _ in loop)
+        edges.extend((start + i, start + (i + 1) % len(loop)) for i in range(len(loop)))
+
+    verts, _, triangles, sources, edge_sources, _ = delaunay_2d_cdt(
+        points, edges, [], 1, 1e-8, True
+    )
+    # Most slices are simple disjoint or nested outlines. Avoid probing
+    # every triangle unless constraints were split or coincident.
+    if (len(verts) == len(points) and all(len(ids) == 1 for ids in sources)
+            and sum(map(len, edge_sources)) == len(edges)):
+        return None
+    return verts, triangles
+
+
+def _resolve_slice_boundaries(loops: list, z_m: float, is_filled: Optional[FillTest]) -> list:
+    """Split crossing outlines before encoding a whole ROI with XOR.
+
+    Blender's constrained triangulation divides the slice into regions of
+    constant membership. Keep only edges separating filled and empty regions.
+    This also handles a cavity partly filled by another solid.
+    """
+    if len(loops) < 2 or is_filled is None:
+        return loops
+    subdivision = _triangulate_intersections(loops)
+    if subdivision is None:
+        return _keep_boundary_loops(loops, z_m, is_filled)
+    verts, triangles = subdivision
+
+    boundary = set()
+    for a, b, c in triangles:
+        centre = (verts[a] + verts[b] + verts[c]) / 3
+        inside = is_filled(centre.x, centre.y, z_m)
+        if inside is None:
+            raise ValueError(f"Ambiguous RT Structure intersection at Z={z_m * 1000:g} mm")
+        if inside:
+            for u, v in ((a, b), (b, c), (c, a)):
+                edge = (min(u, v), max(u, v))
+                if edge in boundary:
+                    boundary.remove(edge)
+                else:
+                    boundary.add(edge)
+
+    bm = bmesh.new()
+    try:
+        nodes = [bm.verts.new((v.x, v.y, z_m)) for v in verts]
+        outline = [bm.edges.new((nodes[a], nodes[b])) for a, b in sorted(boundary)]
+        result, dropped = _walk_loops(outline)
+        if dropped or not result:
+            raise ValueError(f"Could not resolve RT Structure contours at Z={z_m * 1000:g} mm")
+        return result
+    finally:
+        bm.free()
+
+
 def _keep_boundary_loops(
     loops: Sequence[Sequence[Sequence[float]]],
     z_m: float,
@@ -934,10 +997,11 @@ def export_rtstruct_to_dicom_iter(
                 contours, dropped = stop.value
                 if any(len(loops) > 1 for loops in contours.values()):
                     is_filled = object_fill_test(obj, depsgraph, apply_modifiers=apply_modifiers)
-                    contours = {
-                        z_m: _keep_boundary_loops(loops, z_m, is_filled)
-                        for z_m, loops in contours.items()
-                    }
+                    try:
+                        for z_m, loops in contours.items():
+                            contours[z_m] = _resolve_slice_boundaries(loops, z_m, is_filled)
+                    except ValueError as exc:
+                        return {"error": f"ROI '{obj.name}': {exc}"}
                 all_contours.append(contours)
                 if dropped:
                     warnings.append(
