@@ -487,3 +487,42 @@ def test_relative_export_path_of_a_saved_file_stays_beside_the_blend(monkeypatch
         ),
     )
     assert utils.resolve_output_directory("//DICOM_Export") == str(blend_dir / "DICOM_Export")
+
+
+def test_drr_memory_accounts_for_detector_and_sample_blocks():
+    scene = SimpleNamespace(render=SimpleNamespace(
+        resolution_x=1920, resolution_y=1080, resolution_percentage=100,
+    ))
+    props = _props(ui_mode="ADVANCED", export_image_series=False, export_drr=True)
+    estimate = operators.estimate_export_memory
+    assert estimate(32**3, props, scene) >= 46_761_965
+    scene.render.resolution_x, scene.render.resolution_y = 4096, 4
+    assert estimate(32 * 32 * 520, props, scene) >= 68_700_014
+    scene.render.resolution_x = scene.render.resolution_y = 16384
+    assert constants.grid_limits_exceeded(32, 32, 32, estimate(32**3, props, scene))
+    props.drr_resolution_scale = 0.1
+    assert not constants.grid_limits_exceeded(32, 32, 32, estimate(32**3, props, scene))
+
+
+def test_all_empty_animation_has_no_grid_and_restores_time(monkeypatch):
+    scene = SimpleNamespace(frame_current=10, frame_subframe=0.5)
+
+    def set_time(frame, subframe):
+        scene.frame_current, scene.frame_subframe = frame, subframe
+
+    scene.frame_set = set_time
+    context = SimpleNamespace(scene=scene, evaluated_depsgraph_get=lambda: None)
+    monkeypatch.setattr(operators, "_mesh_bounds_for_objects", lambda *a, **kw: None)
+    with pytest.raises(ValueError, match="any requested frame"):
+        list(operators._bounds_across_frames_iter(context, [], [1, 2], apply_modifiers=True))
+    assert (scene.frame_current, scene.frame_subframe) == (10, 0.5)
+
+
+def test_custom_intensity_and_scene_presets():
+    mesh = SimpleNamespace(dicomator_material="CORTICAL_BONE", dicomator_hu=-75)
+    assert operators._image_intensity(mesh, "CT") == 1100
+    assert operators._image_intensity(mesh, "MRI_T1") == 10
+    assert operators._image_intensity(mesh, "MRI_T2") == 8
+    mesh.dicomator_material = "CUSTOM"
+    assert operators._image_intensity(mesh, "CT") == -75
+    assert operators._image_intensity(mesh, "MRI_T1") == 0

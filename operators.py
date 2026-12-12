@@ -47,7 +47,6 @@ from .constants import (
     describe_grid_limits,
     describe_with_suffix,
     ensure_pydicom_available,
-    estimate_peak_memory_bytes_for_props,
     four_d_export_enabled,
     get_material_intensity,
     grid_limits_exceeded,
@@ -59,7 +58,7 @@ from .constants import (
     validate_dicom_pixel_size,
 )
 from .dicom_export import export_projection_to_dicom, export_voxel_grid_to_dicom_iter
-from .drr import drr_camera_error, generate_drr_from_hu_volume_iter
+from .drr import drr_camera_error, estimate_export_memory, generate_drr_from_hu_volume_iter
 from .rtdose_export import export_rtdose_to_dicom
 from .rtstruct_export import _world_bmesh, export_rtstruct_to_dicom_iter
 from .utils import get_float_prop, resolve_output_directory
@@ -298,6 +297,16 @@ def _drr_hu_for_mr_export(obj) -> float:
     return 0.0 if value is None else value
 
 
+def _image_intensity(obj, modality: str) -> float:
+    """Resolve shared mesh presets in the exporting scene's modality."""
+    preset = get_material_intensity(getattr(obj, "dicomator_material", "CUSTOM"), modality)
+    if preset is not None:
+        return float(preset)
+    if modality in MRI_MODALITIES:
+        return _mr_signal_for_object(obj)
+    return float(getattr(obj, "dicomator_hu", DEFAULT_DENSITY))
+
+
 def _mr_signal_for_object(obj) -> float:
     """Signal intensity a mesh contributes to an MR image (never negative).
 
@@ -332,7 +341,7 @@ def _mesh_bounds_for_objects(
     *,
     apply_modifiers: bool,
     depsgraph: bpy.types.Depsgraph | None,
-) -> tuple[float, float, float, float, float, float]:
+) -> tuple[float, float, float, float, float, float] | None:
     """Return world-space bounds for the selected objects on the current frame."""
 
     min_x = min_y = min_z = float('inf')
@@ -354,7 +363,7 @@ def _mesh_bounds_for_objects(
             found_vertex = True
 
     if not found_vertex:
-        raise ValueError("No valid mesh geometry found while estimating bounds")
+        return None
     return min_x, max_x, min_y, max_y, min_z, max_z
 
 
@@ -382,6 +391,9 @@ def _bounds_across_frames_iter(
                 apply_modifiers=apply_modifiers,
                 depsgraph=depsgraph,
             )
+            if frame_bounds is None:
+                yield index, len(frames)
+                continue
             min_x = min(min_x, frame_bounds[0])
             max_x = max(max_x, frame_bounds[1])
             min_y = min(min_y, frame_bounds[2])
@@ -392,6 +404,8 @@ def _bounds_across_frames_iter(
     finally:
         context.scene.frame_set(saved_frame, subframe=saved_subframe)
 
+    if min_x == math.inf:
+        raise ValueError("No valid mesh geometry found in any requested frame")
     return min_x, max_x, min_y, max_y, min_z, max_z
 
 
@@ -688,7 +702,8 @@ class DICOMATOR_OT_export_dicom(Operator):
         if export_image_series and modality_key in MRI_MODALITIES:
             negative = [
                 obj.name for obj in ct_objects
-                if float(getattr(obj, "dicomator_hu", DEFAULT_DENSITY)) < 0.0
+                if getattr(obj, "dicomator_material", "CUSTOM") == "CUSTOM"
+                and float(getattr(obj, "dicomator_hu", DEFAULT_DENSITY)) < 0.0
             ]
             if negative:
                 shown = ", ".join(negative[:5]) + ("..." if len(negative) > 5 else "")
@@ -898,29 +913,12 @@ class DICOMATOR_OT_export_dicom(Operator):
         # MR represents air as signal void (0), not as -1000 HU.
         background_value = 0.0 if dicom_modality == "MR" else AIR_DENSITY
 
-        non_manifold = yield from _run_subtask(
-            _non_manifold_names_iter(
-                config['export_objects'],
-                apply_modifiers=apply_modifiers,
-                depsgraph=context.evaluated_depsgraph_get(),
-            ),
-            0.0,
-            0.01,
-        )
-        if non_manifold:
-            shown = ", ".join(non_manifold[:5])
-            suffix = "..." if len(non_manifold) > 5 else ""
-            self.report(
-                {'WARNING'},
-                f"Non-manifold meshes may voxelize/contour incorrectly: {shown}{suffix}",
-            )
-
         # ------------------------------------------------------------------
         # Compute a UNIFIED bounding box across enabled export objects
         # (CT + RTDOSE + RTSTRUCT as requested) so exported files share the
         # same coordinate space and FrameOfReferenceUID is meaningful.
         #
-        # Single-phase exports evaluate each mesh exactly once here (BVH +
+        # Single-phase exports prepare each mesh here (BVH +
         # bounds) and reuse the prepared geometry during voxelization; 4D
         # exports must re-evaluate per frame, so they keep the bounds-only
         # sweep and rebuild geometry inside each phase.
@@ -972,8 +970,8 @@ class DICOMATOR_OT_export_dicom(Operator):
         if export_rtdose:
             validate_dicom_pixel_size(estimated_width, estimated_height, bytes_per_pixel=4, frames=estimated_depth)
         total_estimated_voxels = estimated_width * estimated_height * estimated_depth
-        estimated_peak_bytes = estimate_peak_memory_bytes_for_props(
-            total_estimated_voxels, props
+        estimated_peak_bytes = estimate_export_memory(
+            total_estimated_voxels, props, context.scene
         )
         oversized = grid_limits_exceeded(
             estimated_width,
@@ -1052,6 +1050,19 @@ class DICOMATOR_OT_export_dicom(Operator):
 
                 context.scene.frame_set(frame, subframe=subframe)
                 depsgraph = context.evaluated_depsgraph_get()
+                non_manifold = yield from _run_subtask(
+                    _non_manifold_names_iter(
+                        config['export_objects'], apply_modifiers=apply_modifiers, depsgraph=depsgraph,
+                    ),
+                    phase_start, phase_start + 0.02 * type_span,
+                )
+                if non_manifold:
+                    shown = ", ".join(non_manifold[:5])
+                    suffix = "..." if len(non_manifold) > 5 else ""
+                    self.report(
+                        {'WARNING'},
+                        f"Frame {frame}: Non-manifold meshes may voxelize/contour incorrectly: {shown}{suffix}",
+                    )
                 camera_obj = None
                 if export_drr:
                     camera_obj = context.scene.camera
@@ -1062,6 +1073,8 @@ class DICOMATOR_OT_export_dicom(Operator):
                     if camera_obj.data.type == 'PERSP' and not warned_perspective:
                         self.report({'WARNING'}, "Perspective DRRs omit patient-space geometry")
                         warned_perspective = True
+                phase_start += 0.02 * type_span
+                type_span = (phase_end - phase_start) / num_active
                 yield phase_start
 
                 phase_suffix = ""
@@ -1102,14 +1115,15 @@ class DICOMATOR_OT_export_dicom(Operator):
                             background_value=background_value,
                             messages=voxel_messages,
                             prepared=prepared_geometry,
-                            value_for_object=_mr_signal_for_object if dicom_modality == "MR" else None,
+                            allow_empty=num_phases > 1,
+                            value_for_object=partial(_image_intensity, modality=config["modality_key"]),
                             use_object_priority=ui_feature_visible(props, UI_FEATURE_OBJECT_PRIORITY),
                         ),
                         t_start,
                         t_start + type_span * 0.45,
                     )
                     for message in voxel_messages:
-                        self.report({'WARNING'}, message)
+                        self.report({'WARNING'}, f"Frame {frame}: {message}")
 
                     if export_image_series:
                         write_start = phase_start + slot * type_span
@@ -1190,6 +1204,7 @@ class DICOMATOR_OT_export_dicom(Operator):
                                     depsgraph=depsgraph,
                                     background_value=AIR_DENSITY,
                                     prepared=prepared_geometry,
+                                    allow_empty=num_phases > 1,
                                     value_for_object=_drr_hu_for_mr_export,
                                     use_object_priority=ui_feature_visible(props, UI_FEATURE_OBJECT_PRIORITY),
                                 ),
@@ -1285,12 +1300,13 @@ class DICOMATOR_OT_export_dicom(Operator):
                             accumulate=getattr(props, "dose_accumulation", "SUM") == "SUM",
                             messages=dose_messages,
                             prepared=prepared_geometry,
+                            allow_empty=num_phases > 1,
                         ),
                         t_start,
                         t_start + type_span * 0.9,
                     )
                     for message in dose_messages:
-                        self.report({'WARNING'}, message)
+                        self.report({'WARNING'}, f"Frame {frame}: {message}")
 
                     dose_series_uid = shared_constants.generate_uid()
                     result = export_rtdose_to_dicom(

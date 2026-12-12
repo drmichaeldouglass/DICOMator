@@ -230,7 +230,7 @@ def _assert_face_on_slice_plane_fills_the_slice() -> None:
         DICOMator.unregister()
 
 
-def _run_operator(scene, meshes):
+def _run_operator(scene, meshes, report=lambda *args: None):
     """Drive the real export job while standing in for Blender's UI event loop."""
     context = SimpleNamespace(
         scene=scene, selected_objects=meshes, active_object=meshes[0], window=None,
@@ -242,7 +242,7 @@ def _run_operator(scene, meshes):
             event_timer_remove=lambda timer: None, modal_handler_add=lambda operator: None,
         ),
     )
-    operator = SimpleNamespace(report=lambda *args: None, _timer=None)
+    operator = SimpleNamespace(report=report, _timer=None)
     operator._export_job = lambda ctx, config: DICOMATOR_OT_export_dicom._export_job(
         operator, ctx, config
     )
@@ -365,6 +365,93 @@ def _assert_marker_bound_drr_export() -> None:
         DICOMator.unregister()
 
 
+def _joined_cubes(specs):
+    """Join independent cube shells without performing a Boolean union."""
+    parts = []
+    for size, x, y, z in specs:
+        bpy.ops.mesh.primitive_cube_add(size=size, location=(x, y, z))
+        parts.append(bpy.context.object)
+    for part in parts:
+        part.select_set(True)
+    bpy.ops.object.join()
+    bpy.context.view_layer.update()
+    return bpy.context.object
+
+
+def _assert_export_regressions() -> None:
+    DICOMator.register()
+    scene = bpy.context.scene
+    other = bpy.data.scenes.new("Linked MR")
+    try:
+        props = scene.dicomator_props
+        props.ui_mode = "BASIC"
+        props.imaging_modality = "CT"
+        stacked = _joined_cubes([(0.02, 0, 0, z) for z in (-0.01, 0.01)])
+        stacked.dicomator_material = "CORTICAL_BONE"
+        other.collection.objects.link(stacked)
+        other.dicomator_props.imaging_modality = "MRI_T1"
+        with tempfile.TemporaryDirectory() as root:
+            props.export_directory = str(Path(root) / "ct")
+            outcome = _run_operator(scene, [stacked])
+            assert "success" in outcome, outcome
+            slices = [pydicom.dcmread(f) for f in Path(props.export_directory).glob("CT*.dcm")]
+            assert sum(np.count_nonzero(ds.pixel_array == 1100) for ds in slices) == 2000
+        stacked.dicomator_dose = 5
+        dose, _, _ = DICOMator.voxelize_objects_to_dose([stacked], 0.002)
+        assert np.count_nonzero(dose == 5) == 2000 and dose.max() == 5
+
+        # A real cavity forces XOR across the ROI. Overlapping solids must
+        # still be a union, both for collinear edges and true crossings.
+        for offset in (0, 0.005):
+            roi = _joined_cubes([
+                (0.04, 0, 0, 0), (0.02, 0, 0, 0),
+                (0.02, 0.06, 0, 0), (0.02, 0.07, offset, 0),
+            ])
+            with tempfile.TemporaryDirectory() as root:
+                result = DICOMator.export_rtstruct_to_dicom(
+                    [roi], Vector((0, 0, -0.0005)), 0.001, 1, root,
+                    bpy.context.evaluated_depsgraph_get(),
+                )
+                assert "success" in result, result
+                ds = pydicom.dcmread(Path(root) / "RTStruct.dcm")
+                contours = ds.ROIContourSequence[0].ContourSequence
+                assert len(contours) == 3
+                areas = []
+                for contour in contours:
+                    assert contour.ContourGeometricType == "CLOSEDPLANAR_XOR"
+                    x, y, _ = np.array(contour.ContourData, dtype=float).reshape(-1, 3).T
+                    areas.append(abs(x @ np.roll(y, 1) - y @ np.roll(x, 1)) / 2)
+                assert np.allclose(sorted(areas), [400, 600 + offset * 10000, 1600])
+
+        bpy.ops.mesh.primitive_cube_add(size=0.02)
+        animated = bpy.context.object
+        animated.dicomator_hu = 250
+        build = animated.modifiers.new("Build", "BUILD")
+        build.frame_start, build.frame_duration = 1, 3
+        scene.frame_set(5)
+        props.ui_mode = "ADVANCED"
+        props.export_image_series = props.apply_modifiers = props.export_4d = True
+        props.export_drr = props.use_timeline_range = False
+        props.frame_start, props.frame_end, props.frame_step = 1, 4, 1
+        with tempfile.TemporaryDirectory() as root:
+            props.export_directory = str(Path(root) / "animated")
+            reports = []
+            outcome = _run_operator(scene, [animated], lambda level, msg: reports.append(msg))
+            assert "success" in outcome, outcome
+            assert any("Frame 1: No filled" in msg for msg in reports), reports
+            assert any("Frame 2: Non-manifold" in msg for msg in reports), reports
+            grids = []
+            for phase in range(1, 5):
+                files = sorted(Path(props.export_directory).glob(f"Phase_{phase:03d}_CT*.dcm"))
+                grids.append(np.stack([pydicom.dcmread(f).pixel_array for f in files]))
+            assert len({grid.shape for grid in grids}) == 1
+            assert grids[0].max() == -1000 and grids[-1].max() == 250
+            assert scene.frame_current == 5
+    finally:
+        bpy.data.scenes.remove(other)
+        DICOMator.unregister()
+
+
 def main() -> None:
     assert constants.ensure_pydicom_available(), constants.get_pydicom_error()
     _assert_failed_registration_rolls_back()
@@ -378,6 +465,7 @@ def main() -> None:
     _assert_animated_export_and_mode_priority()
     _assert_mr_export_is_non_negative_in_a_shared_folder()
     _assert_marker_bound_drr_export()
+    _assert_export_regressions()
     print(f"DICOMator Blender smoke test passed in Blender {bpy.app.version_string}")
 
 

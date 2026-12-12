@@ -584,6 +584,10 @@ MAX_TOTAL_VOXELS = 100_000_000
 MAX_ESTIMATED_MEMORY_BYTES = 2 * 1024**3
 
 
+DRR_RAYS_PER_CHUNK = 4096
+DRR_SAMPLE_BLOCK = 256
+
+
 def estimate_peak_memory_bytes(
     total_voxels: int,
     *,
@@ -592,6 +596,7 @@ def estimate_peak_memory_bytes(
     export_rtdose: bool,
     artifacts_enabled: bool,
     gibbs_enabled: bool,
+    detector_size: tuple[int, int] | None = None,
 ) -> int:
     """Conservatively estimate peak array memory for the selected pipeline.
 
@@ -631,10 +636,22 @@ def estimate_peak_memory_bytes(
     # 24 B/voxel including the grid). The export operator releases the image
     # grids before this stage, so the two stages do not stack.
     dose_bytes = 24 if export_rtdose else 0
-    return total * max(image_bytes, dose_bytes, 2)
+    image_peak = total * image_bytes
+    if export_drr and detector_size is not None:
+        width, height = detector_size
+        rows = max(1, min(height, DRR_RAYS_PER_CHUNK // width))
+        # tracemalloc: 68.7 MB at 4096 rays x 256 samples (including
+        # a 32x32x520 volume), 46.8 MB for a 1920x1080 detector on 32^3.
+        # Include previous-block arrays still live during reassignment,
+        # per-ray geometry, and full detector percentile/normalization copies.
+        image_peak += width * rows * (72 * DRR_SAMPLE_BLOCK + 256)
+        image_peak += width * height * 24
+    return max(image_peak, total * max(dose_bytes, 2))
 
 
-def estimate_peak_memory_bytes_for_props(total_voxels: int, props) -> int:
+def estimate_peak_memory_bytes_for_props(
+    total_voxels: int, props, *, detector_size: tuple[int, int] | None = None,
+) -> int:
     """Return the peak-memory estimate for the outputs selected in ``props``.
 
     The estimate follows the UI mode, so it describes the pipeline the export
@@ -650,6 +667,7 @@ def estimate_peak_memory_bytes_for_props(total_voxels: int, props) -> int:
         export_rtdose=outputs["rtdose"],
         artifacts_enabled=bool(active),
         gibbs_enabled="enable_gibbs_ringing" in active,
+        detector_size=detector_size,
     )
 
 

@@ -310,8 +310,8 @@ def _object_geometry(
     surfaces that merely overlap (organs joined into one object) fill their
     overlap instead of cancelling it. Face normals are never consulted.
 
-    Faces are grouped into surfaces by vertex position, so seams with
-    duplicated vertices do not split a closed surface. Pieces that are still
+    Closed islands keep their original connectivity. Open fragments are
+    welded by position to repair seams with duplicated vertices. Pieces that are still
     open after that are pooled into one even/odd surface.
     """
     if apply_modifiers and depsgraph is not None:
@@ -330,10 +330,29 @@ def _object_geometry(
         return None
     bounds = _vertex_bounds(verts_world)
 
-    vertex_ids = _welded_vertex_ids(verts_world)
-    islands = _polygon_islands(polygons, len(verts_world), vertex_ids)
+    # A Blender join preserves separate topology. Welding first would
+    # connect two watertight solids at their common face, giving three
+    # crossings instead of two independent entry/exit pairs.
+    islands = _polygon_islands(polygons, len(verts_world))
     if len(islands) == 1:
         return [(BVHTree.FromPolygons(verts_world.tolist(), polygons), 1, bounds)], bounds
+
+    open_edges = _polygons_on_open_edges(polygons)
+    closed_islands = []
+    fragments = []
+    for island in islands:
+        (fragments if open_edges[island].any() else closed_islands).append(island)
+
+    # Repair split seams only among pieces that actually need welding.
+    open_islands = []
+    if fragments:
+        indices = np.concatenate(fragments)
+        pieces = [polygons[i] for i in indices]
+        vertex_ids = _welded_vertex_ids(verts_world)
+        open_edges = _polygons_on_open_edges(pieces, vertex_ids)
+        for island in _polygon_islands(pieces, len(verts_world), vertex_ids):
+            target = open_islands if open_edges[island].any() else closed_islands
+            target.append(indices[island])
 
     def island_surface(polygon_indices: np.ndarray) -> tuple[BVHTree, np.ndarray]:
         island_polygons = [polygons[index] for index in polygon_indices.tolist()]
@@ -347,14 +366,6 @@ def _object_geometry(
             [[remap[vertex] for vertex in poly] for poly in island_polygons],
         )
         return bvh, island_verts
-
-    # Only a closed surface has a well-defined inside, so only closed islands
-    # take part in the solid/cavity winding. Open pieces (a surface whose
-    # parts do not quite meet, stray faces) are pooled into one surface that
-    # is ray-cast with plain even/odd pairing, as a single-BVH mesh would be.
-    on_open_edge = _polygons_on_open_edges(polygons, vertex_ids)
-    closed_islands = [island for island in islands if not np.any(on_open_edge[island])]
-    open_islands = [island for island in islands if np.any(on_open_edge[island])]
 
     shells: list[tuple[BVHTree, Bounds, np.ndarray]] = []
     for island in closed_islands:
@@ -509,6 +520,7 @@ def _voxelize_objects_iter(
     messages: Optional[list[str]] = None,
     prepared: Optional[dict[str, PreparedGeometry]] = None,
     use_object_priority: bool = True,
+    allow_empty: bool = False,
 ) -> VoxelizeGenerator:
     """Shared ray-casting voxelizer.
 
@@ -524,6 +536,7 @@ def _voxelize_objects_iter(
     :func:`prepare_object_geometry_iter`) keyed by ``name_full``, avoiding a
     second mesh evaluation and BVH build; objects missing from the cache are
     treated as skipped (they had no usable geometry when prepared).
+    With a shared bounding box, allow_empty permits background-only phases.
     """
     if not objects:
         raise ValueError(f"No objects provided for {label} voxelization")
@@ -615,7 +628,7 @@ def _voxelize_objects_iter(
             obj_min_z, obj_max_z,
         ))
 
-    if not object_data:
+    if not object_data and not (allow_empty and bbox_override is not None):
         raise ValueError(
             f"No voxelizable {label} objects: all selected meshes were skipped "
             f"({', '.join(skipped_names)})"
@@ -639,6 +652,7 @@ def _voxelize_objects_iter(
         ),
     )
     processed = 0
+    filled = False
 
     for object_name, shells, value, ix0, ix1, iy0, iy1, obj_min_z, obj_max_z in object_data:
         # A bbox_override may crop through a solid. Start below the mesh and
@@ -727,6 +741,7 @@ def _voxelize_objects_iter(
                     ]
 
                 for s_idx, e_idx in intervals:
+                    filled = True
                     if accumulate:
                         grid[ix, iy, s_idx:e_idx + 1] += value
                     else:
@@ -755,6 +770,8 @@ def _voxelize_objects_iter(
                 warning += f", {unresolved} remained ambiguous and may need mesh repair"
             _skip(warning)
 
+    if not filled:
+        _skip(f"No filled {label} voxels. The grid contains only background.")
     LOGGER.info("Voxelization complete (%s grid)", label)
     yield total_columns, total_columns
     return grid, origin, (width, height, depth)
@@ -808,6 +825,7 @@ def voxelize_objects_to_hu_iter(
     prepared: Optional[dict[str, PreparedGeometry]] = None,
     value_for_object: Optional[Callable[[Object], float]] = None,
     use_object_priority: bool = True,
+    allow_empty: bool = False,
 ) -> VoxelizeGenerator:
     """Generator variant of :func:`voxelize_objects_to_hu`.
 
@@ -841,6 +859,7 @@ def voxelize_objects_to_hu_iter(
         label="HU",
         messages=messages,
         prepared=prepared,
+        allow_empty=allow_empty,
         use_object_priority=use_object_priority,
     )
 
@@ -887,6 +906,7 @@ def voxelize_objects_to_dose_iter(
     accumulate: bool = True,
     messages: Optional[list[str]] = None,
     prepared: Optional[dict[str, PreparedGeometry]] = None,
+    allow_empty: bool = False,
 ) -> VoxelizeGenerator:
     """Generator variant of :func:`voxelize_objects_to_dose`."""
     def dose_for_object(obj: Object) -> float:
@@ -907,6 +927,7 @@ def voxelize_objects_to_dose_iter(
         label="dose",
         messages=messages,
         prepared=prepared,
+        allow_empty=allow_empty,
     )
 
 

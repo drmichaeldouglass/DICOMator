@@ -325,6 +325,9 @@ def test_nested_loops_follow_the_voxelizer_fill_rule(
     z0 = _z_for_slice(0)
     outer = _square(0.0, 0.0, 0.1, z0)
     lobe = _square(0.03, 0.03, 0.02, z0)
+    # Strictly nested squares have no edge intersections. The Blender
+    # smoke suite exercises the real CDT on crossing and nested contours.
+    monkeypatch.setattr(rtstruct_export, "_triangulate_intersections", lambda loops: None)
 
     def fake_extract(obj, z_positions_m, depsgraph, *, apply_modifiers=True):
         yield 1, 1
