@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "dicomator"
-version = "4.2.0"
+version = "4.3.0"
 name = "DICOMator"
 tagline = "Create synthetic CT, MR, DRR and radiotherapy DICOM data"
 maintainer = "Michael Douglass"

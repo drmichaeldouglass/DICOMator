@@ -4,7 +4,7 @@
   <img src="docs/assets/dicomator-logo.png" alt="DICOMator voxel cube logo" width="256" />
 </p>
 
-Blender add-on that converts selected mesh objects into DICOM outputs for synthetic CT/MR image series, camera-based digitally reconstructed radiographs (DRRs), RT Dose grids, and RT Structure Sets. It voxelizes the active mesh selection directly into modality-appropriate intensities, supports single-phase or 4D acquisitions, and layers in synthetic artifacts tailored to the chosen modality for training or visualization workflows.
+Blender add-on that converts selected mesh objects into DICOM outputs for synthetic CT/MR and research PET image series, camera-based digitally reconstructed radiographs (DRRs), RT Dose grids, and RT Structure Sets. It voxelizes the active mesh selection directly into modality-appropriate intensities, supports single-phase or 4D acquisitions, and layers in synthetic artifacts tailored to the chosen modality for training or visualization workflows.
 
 > [!WARNING]
 > DICOMator produces synthetic research, education, and visualization data. It is not a medical device, is not validated for clinical diagnosis or treatment, and must not be imported into a clinical workflow as patient-acquired data. Every generated SOP instance is marked `SyntheticData = YES`.
@@ -33,19 +33,71 @@ This independent research panel generates a matched, synthetic CT/MR/PET study w
 ### First phantom
 
 1. Set scene Unit Scale to 1.0. Use a closed tissue mesh (for example a 100 mm sphere) and a separate smaller closed seed inside it (for example an off-centre 12 mm sphere). Optionally add an internal vascular source mesh. The evaluated geometry includes modifiers.
-2. Under **DICOMator → Tumour Research** assign these objects explicitly. Choose an export folder and start with the defaults. **Simulate and export CT, MR, PET** runs synchronously. Use coarse voxels first. Grids are limited to 512 samples per axis, 2.5 million voxels and a bounded step budget.
+2. Under **DICOMator → Tumour Research** assign these objects explicitly. Choose an export folder and start with the defaults. **Simulate and export CT, MR, PET** shows progress. Esc cancels between processing steps. Background scripts run synchronously. Grids are limited to 512 samples per axis, 2.5 million voxels and a bounded step budget.
 3. Each run creates a unique SYN folder. Give planners only the images folder. For a paired comparison plan first with CT and MR, then add PET on the same case. Keep the hidden truth and previews separate until plans are locked. Check orientation, scale, overlays and frame linkage before analysis. RayStation interoperability needs local verification.
 4. For unblinded review select the truth NPZ, field and axial position. **Load slice in Images** creates a grayscale Blender image. Select it in the Image Editor if none is open. Intensities are divided by the field maximum for display. Use the original arrays for measurements.
 5. Export each plan's total physical RTDOSE in Gy. Select the file, enter the actual equal fraction count and press **Score synthetic plan**. Each run writes a separate JSON beside truth.npz. Compare residual_relative_to_total for the same case across plans. The microscopic and occult groups can overlap. Empty groups are null.
 
-### Model and limitations
+### Biology and ground truth
 
-- Arrays use x,y,z in DICOMator's world axes. origin_mm is the first voxel centre and spacing_mm is isotropic. The NPZ stores the input seed mask, initial density, tissue, final fields, frame UID, numerical parameters and masks. Use numpy.load with allow_pickle=False.
-- Seed density starts at 0.6 of carrying capacity. A six-connected, exponentially declining halo follows paths inside tissue, with grid-direction bias. Extents below one voxel give no halo. Density evolves by conservative diffusion and oxygen-modulated logistic growth. Days = 0 preserves the initial condition. Microscopic means positive density below a user cutoff, not individually resolved cells.
-- Vascular capacity V increases at rate k × density × (1 − relative oxygen) × (1 − V). The optional vascular mesh sets V to one. Oxygen uses V / (V + demand × density), zero for zero supply, then one bounded neighbour mixing step and supply pressure scaling. This is a phenomenological angiogenesis proxy without explicit capillaries, flow or necrosis.
-- For pressure p, OMF = (p + K/OERmax)/(p + K). Effective α and β are the oxic inputs multiplied by OMF and OMF² respectively. These are illustrative tumour response fields. Outside tissue all fields are zero. The simple models are inspired by [glioma growth modelling](https://pmc.ncbi.nlm.nih.gov/articles/PMC3398690/) and [oxygen-dependent LQ modelling](https://pmc.ncbi.nlm.nih.gov/articles/PMC7425994/). Parameters are uncalibrated.
-- Each cutoff gates the local tumour contribution. CT and MR use a uniform tissue baseline plus linear contrast, subject to integer rounding. PET uses a count background, linear uptake, Gaussian resolution loss and seeded Poisson noise. PT exports use CNTS, without SUV or tracer kinetics. A below-cutoff location can still receive PET spill-in. The masks describe signal inputs, not observer performance.
-- Scoring uses trilinear interpolation for identity-oriented axial grids in the same frame, including nonuniform or reversed slice spacing. It rejects incomplete disease coverage. Check the chosen fraction count and dose manually. Only use equal identical fractions. For total D and n fractions the model averages exp(−αD − βD²/n) weighted by initial pre-irradiation density. No repopulation, treatment-time reoxygenation, variable fraction delivery or patient outcome model is included. Smaller simulated residual burden does not establish an overall survival advantage.
+The tissue, tumour seed, optional vascular source and optional PET background organ must be distinct closed meshes. The exporter checks evaluated edges and voxel containment. Check the masks before analysis because manifold edges alone cannot rule out self-intersections or sub-voxel features. All data are synthetic. Model parameters and tracer weights are illustrative and have no patient calibration.
+
+- The hidden truth uses x,y,z in DICOMator world axes. The first voxel centre is `origin_mm`. Use `numpy.load(path, allow_pickle=False)`. The archive records labelled masks, the initial field, growth and PET settings, numerical parameters, frame UID and model version. New settings change prior numerical results. Keep the version and reuse the same truth file for paired comparisons.
+- Viable density starts at 0.6 in the seed. Outside it, the initial halo uses an upwind Eikonal distance through tissue from seed faces. Halo density is the face amplitude multiplied by exp(−3 × distance / extent). An extent below half a voxel adds no halo. Check spacing convergence for each geometry. Diffusion conserves mass across internal faces and the logistic reaction uses local oxygen. Days = 0 preserves the initial density.
+- Vascular recruitment needs both hypoxic demand and vascular support in the voxel or a face neighbour. The vascular source mask maintains capacity one in viable tissue. Optional regression reduces unmaintained vessels, and compression reduces flow by a factor of 1 / (1 + compression × density). The oxygen solver uses a screened diffusion equation with no-flux boundaries and equilibrium flow / (flow + demand × density), zero when both vanish. Transport length is in mm. Sustained hypoxia can irreversibly remove viable tumour voxels and exclude them from subsequent invasion. Set necrosis days to zero to disable this effect.
+- For pressure p, OMF = (p + K/OERmax)/(p + K). Effective α and β equal the oxic inputs multiplied by OMF and OMF². The response fields are zero outside tissue. The relative clonogen field is (1 + bias × h)/(1 + bias), where h = 3/(3 + p). It stays fixed during scoring. These simplified models draw inspiration from [glioma growth modelling](https://pmc.ncbi.nlm.nih.gov/articles/PMC3398690/) and [oxygen-dependent LQ modelling](https://pmc.ncbi.nlm.nih.gov/articles/PMC7425994/).
+- Microscopic means viable density below the chosen cutoff. PET-exclusive means at or above the PET cutoff and below both CT and MR cutoffs. These overlap other groups. The masks describe signal eligibility before tracer weighting, rounding, blur and noise. For instance, a voxel with no perfusion may be eligible yet produce no hypoxia tracer signal. Observer detection needs an independent blinded test.
+
+### PET acquisition
+
+Use density contrast to isolate the imaging effects. For tracer experiments use the presets below. All use background activity × (organ multiplier + 9 × eligible density × contrast). The multiplier is zero outside tissue, one in ordinary tissue and adjustable inside the optional organ. Here f is the perfusion proxy and u = f/(f + 0.1).
+
+| Preset | Illustrative contrast |
+|---|---|
+| Density | 1 |
+| FDG | u × (1 + h) |
+| FET | √u |
+| FMISO | u × h |
+| FAZA | u × h² |
+| Custom | Base + hypoxia weight × h + perfusion weight × f |
+
+The optional attenuation proxy uses a single opposed path along y. Scatter adds a broad 20 mm Gaussian component. Neither models a full PET scanner. Gaussian resolution loss occurs before volume averaging. Choose biology voxels at most half the requested FWHM and verify convergence. Very narrow kernels integrate spill across finite voxels. A PET voxel multiple of 2 converts a 2 mm simulation to 4 mm PET. Grids share the low corner and frame UID. Partial final blocks use zero padding on the high side, so voxel centres and slice counts can differ. Resample using patient geometry.
+
+The seeded Poisson mean equals activity in Bq/mL × voxel volume in mL × acquisition seconds × effective sensitivity. Optional post-filtering correlates noise and changes resolution. For CNTS the exporter encodes the resulting counts. BQML divides by exposure and GML additionally multiplies by phantom mass in grams divided by activity at scan time in Bq. These are synthetic scales. No injected-dose history, physical decay, scanner calibration or tracer kinetics are inferred. Apply the DICOM rescale slope before comparing voxel values. Verify that the receiving system supports the chosen units without applying SUV conversion twice.
+
+### Comparing plans
+
+Selecting another truth archive clears treatment inputs. Selecting another dose clears the fraction count. Use identity-oriented axial PHYSICAL PLAN RTDOSE in Gy in the same frame. The scorer interpolates in patient millimetres, supports nonuniform or reversed slice spacing and rejects incomplete disease coverage. The fraction count is supplied by the researcher.
+
+The static score averages exp(−αD − βD²/n) with pre-treatment density weights for n identical fractions. `residual_relative_to_total` uses the whole initial burden as denominator. Older truth archives support static scoring. For new studies, **Simulate treatment course** optionally splits the plan equally, applies each exposure and evolves invasion, repopulation, vessel state and oxygen between fractions. Zero-day spacing freezes biology between exposures. Complete repair between exposures is assumed. The course requires coverage of any new disease at each exposure. The output includes a JSON history and separate end-of-treatment and follow-up density arrays on the truth grid.
+
+The optional Poisson TCP is exp(−expected survivors), using the supplied peak clonogens/mm³, voxel volume, fixed relative clonogenicity and final viable density. Zero disables TCP. Follow-up records the first whole day that burden returns to baseline, or null if unobserved. This is a model threshold crossing. No clinical recurrence or overall survival inference is supported.
+
+For variable exposures use `tumour_response.course(truth, [(day, plan_dataset, multiplier), ...])` with ascending integer days and a positive multiplier per exposure. For batch comparisons, create a JSON manifest like the following. Paths resolve relative to the manifest. Use a separate truth archive and matching exported plans per phantom.
+
+```json
+{
+  "seed": 42, "samples": 10, "relative_sd": 0.1, "followup": 7,
+  "cases": [{
+    "id": "phantom01", "truth": "SYN-example/truth.npz",
+    "plans": {
+      "CT_MR": {"dose": "baseline.dcm", "fractions": 5, "interval": 1},
+      "CT_MR_PET": {"dose": "comparison.dcm", "fractions": 5, "interval": 1}
+    }
+  }]
+}
+```
+
+Run from Blender's Python console with DICOMator enabled.
+
+```python
+import bpy, importlib
+package = next(a.module for a in bpy.context.preferences.addons if a.module.split(".")[-1].lower() == "dicomator")
+response = importlib.import_module(package + ".tumour_response")
+response.compare_exports("/research/cases.json", "/research/new-report.json")
+```
+
+This synchronous batch function uses the same nonnegative, normally sampled growth and LQ exponent multipliers for each plan in a case. The first plan is the reference. The output gives raw burden ratios, percentiles and paired differences relative to that reference. They describe the specified uncertainty scenarios. Validate local import, spatial registration, activity scaling and dose round-trips in a separate research database before running a cohort. Independent biological data and held-out outcomes would be required for predictive validation.
 
 ## Examples
 
@@ -445,7 +497,7 @@ Every enabled output is written as its own DICOM series inside a single study:
 
 - **Image series output**
   - Modality: CT (`CTImageStorage`) or MR (`MRImageStorage`) depending on the selected imaging modality
-  - Data type: int16 signed (direct HU/intensity values)
+  - CT uses signed int16 HU and MR uses unsigned 16-bit magnitude
   - Background voxels are -1000 HU (air) for CT and 0 (signal void) for MR
   - `ImageType` identifies the images as derived (`DERIVED\PRIMARY\AXIAL` for CT, `DERIVED\PRIMARY\OTHER` for MR); `SyntheticData = YES` and `SpecificCharacterSet = ISO_IR 192` are written to every slice
   - CT slices carry the rescale attributes (`RescaleIntercept = 0`, `RescaleSlope = 1`, `RescaleType = HU`) and a representative `KVP` of 120; the MR IOD omits them
@@ -552,7 +604,9 @@ Every enabled output is written as its own DICOM series inside a single study:
 | `operators.py` | Modal export operator and the staged export pipeline |
 | `voxelization.py` | BVH ray-cast voxelization and selection bounds helpers |
 | `artifacts.py` | Synthetic CT/MR artifact generators |
-| `dicom_export.py` | CT/MR slice and DRR secondary-capture writers |
+| `dicom_export.py` | CT/MR/PT slice and DRR secondary-capture writers |
+| `tumour_growth.py`, `radiosensitivity.py`, `tumour_imaging.py` | Synthetic biology and observations |
+| `tumour_tools.py`, `tumour_score.py`, `tumour_response.py` | Research operators, dose sampling and paired course comparisons |
 | `drr.py` | Camera-based DRR ray casting and detector geometry |
 | `rtdose_export.py` | RT Dose (and companion RT Plan) writer |
 | `rtstruct_export.py` | Mesh-to-contour slicing and RT Structure Set writer |

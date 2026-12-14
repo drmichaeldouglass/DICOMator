@@ -334,3 +334,28 @@ def test_series_description_suffix_leaves_short_descriptions_alone():
     # Multi-byte text is cut on a character boundary, within the byte limit.
     accented = constants.describe_with_suffix("é" * 60, " - DRR")
     assert accented.endswith(" - DRR") and len(accented.encode("utf-8")) <= 64
+
+
+@pytest.mark.parametrize("units",["CNTS","BQML","GML"])
+def test_pet_round_trip(tmp_path,units):
+    grid=np.array([0,100,5000,95000],float).reshape(2,1,2)
+    if units=="GML":
+        grid/=10000
+    _,series=_export(tmp_path,grid,dicom_modality="PT",pet_units=units,pet_duration_s=15)
+    for i,ds in enumerate(series):
+        assert ds.Units==units and ds.ActualFrameDuration==15000
+        assert ds.PixelRepresentation==0 and ds.ImageIndex==i+1
+        assert ds.CollimatorType=="NONE"
+        assert ds.PatientOrientationCodeSequence==[] and ds.PatientGantryRelationshipCodeSequence==[]
+        if units=="GML":
+            assert ds.SUVType=="BW"
+        np.testing.assert_allclose(ds.pixel_array.T*ds.RescaleSlope,grid[:,:,i],atol=float(ds.RescaleSlope)*.51)
+
+
+@pytest.mark.parametrize("modality",["PT","MR"])
+def test_non_ct_export_without_direct_hu(tmp_path,modality):
+    grid=np.array([0,100,5000]).reshape(3,1,1)
+    result=dicom_export.export_voxel_grid_to_dicom(grid,.002,str(tmp_path),BBOX_MIN,dicom_modality=modality)
+    assert "success" in result
+    ds=pydicom.dcmread(next(tmp_path.glob("*.dcm")))
+    np.testing.assert_array_equal(ds.pixel_array.T,grid[:,:,0])

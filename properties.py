@@ -60,6 +60,17 @@ def update_object_material(self, context: bpy.types.Context) -> None:
     apply_material_intensity(self, modality)
 
 
+def reset_fraction_count(self, context) -> None:
+    """Require a fresh explicit fraction count after changing the dose file."""
+    self.bio_fractions = 0
+
+
+def reset_treatment(self, context) -> None:
+    """Prevent carrying a treatment across truth datasets."""
+    self.bio_dose = ""
+    self.bio_fractions = 0
+
+
 class DICOMATOR_PG_properties(bpy.types.PropertyGroup):
     """Properties exposed in the DICOMator UI."""
 
@@ -129,6 +140,84 @@ class DICOMATOR_PG_properties(bpy.types.PropertyGroup):
     bio_fractions: bpy.props.IntProperty(
         name="Equal fractions", default=0, min=0, max=200,
     )
+    bio_organ: bpy.props.PointerProperty(name="Background organ", type=bpy.types.Object)
+    bio_tracer: bpy.props.EnumProperty(
+        name="Synthetic contrast", default="DENSITY",
+        items=[("DENSITY","Density","Linear uptake"), ("FDG","FDG","Metabolism proxy"),
+               ("FET","FET","Transport proxy"), ("FMISO","FMISO","Delivered hypoxia proxy"),
+               ("FAZA","FAZA","Delivered hypoxia proxy"), ("CUSTOM","Custom","Linear mixture")],
+    )
+    bio_units: bpy.props.EnumProperty(
+        name="PET units", default="CNTS",
+        items=[("CNTS","Counts",""), ("BQML","Bq/mL",""), ("GML","SUVbw","Synthetic body weight SUV")],
+    )
+    bio_dynamic: bpy.props.BoolProperty(name="Simulate treatment course", default=False)
+    bio_transport: bpy.props.FloatProperty(
+        name="Oxygen transport (mm)", default=1.0, min=0, max=5,
+    )
+    bio_regression: bpy.props.FloatProperty(
+        name="Regression (/day)", default=0.0, min=0, max=2,
+    )
+    bio_compression: bpy.props.FloatProperty(
+        name="Vessel compression", default=0.0, min=0, max=10,
+    )
+    bio_necrosis: bpy.props.FloatProperty(
+        name="Hypoxic days to necrosis (0 off)", default=0.0, min=0, max=365,
+    )
+    bio_necrosis_po2: bpy.props.FloatProperty(
+        name="Necrosis threshold (mmHg)", default=2.0, min=0, max=100,
+    )
+    bio_binning: bpy.props.IntProperty(
+        name="PET voxel multiple", default=1, min=1, max=8,
+    )
+    bio_duration: bpy.props.FloatProperty(
+        name="Acquisition (s)", default=1.0, min=0.01, max=3600,
+    )
+    bio_background: bpy.props.FloatProperty(
+        name="Background (Bq/mL)", default=2500.0, min=1, max=100000,
+    )
+    bio_weight: bpy.props.FloatProperty(
+        name="Phantom mass (kg)", default=70.0, min=1, max=300,
+    )
+    bio_activity: bpy.props.FloatProperty(
+        name="Activity at scan (MBq)", default=175.0, min=0.1, max=2000,
+    )
+    bio_sensitivity: bpy.props.FloatProperty(
+        name="Effective counts / (Bq s)", default=5.0, min=0.001, max=100,
+    )
+    bio_correlation: bpy.props.FloatProperty(
+        name="Post-filter FWHM (mm)", default=0.0, min=0, max=20,
+    )
+    bio_attenuation: bpy.props.FloatProperty(
+        name="Attenuation (/mm)", default=0.0, min=0, max=0.1,
+    )
+    bio_scatter: bpy.props.FloatProperty(
+        name="Scatter fraction", default=0.0, min=0, max=1,
+    )
+    bio_organ_ratio: bpy.props.FloatProperty(
+        name="Organ / background", default=1.0, min=0, max=100,
+    )
+    bio_custom_base: bpy.props.FloatProperty(
+        name="Density weight", default=1.0, min=0, max=10,
+    )
+    bio_custom_hypoxia: bpy.props.FloatProperty(
+        name="Hypoxia weight", default=0.0, min=0, max=10,
+    )
+    bio_custom_flow: bpy.props.FloatProperty(
+        name="Perfusion weight", default=0.0, min=0, max=10,
+    )
+    bio_clonogen_bias: bpy.props.FloatProperty(
+        name="Hypoxic clonogen enrichment", default=0.0, min=0, max=10,
+    )
+    bio_interval: bpy.props.IntProperty(
+        name="Days between fractions", default=1, min=0, max=30,
+    )
+    bio_followup: bpy.props.IntProperty(
+        name="Regrowth days", default=0, min=0, max=730,
+    )
+    bio_clonogens: bpy.props.FloatProperty(
+        name="Peak clonogens/mm³ (0 disables TCP)", default=0.0, min=0, max=10000000,
+    )
     bio_field: bpy.props.EnumProperty(
         name="Truth field",
         items=[
@@ -140,12 +229,16 @@ class DICOMATOR_PG_properties(bpy.types.PropertyGroup):
             ("beta_per_gy2", "Effective β", ""),
             ("microscopic", "Microscopic disease", ""),
             ("ct_mr_occult", "Below CT and MR cutoffs", ""),
+            ("pet_exclusive", "PET-only signal input", ""),
+            ("necrotic", "Necrotic mask", ""),
+            ("perfusion", "Perfusion proxy", ""),
+            ("clonogen_fraction", "Relative clonogenicity", ""),
             ("all_occult", "Below all cutoffs", ""),
         ],
     )
     bio_slice: bpy.props.FloatProperty(name="Axial position (%)", min=0, max=100, default=50)
-    bio_dose: bpy.props.StringProperty(name="PLAN RTDOSE", subtype="FILE_PATH")
-    bio_truth: bpy.props.StringProperty(name="Truth NPZ", subtype="FILE_PATH")
+    bio_dose: bpy.props.StringProperty(name="PLAN RTDOSE", subtype="FILE_PATH", update=reset_fraction_count)
+    bio_truth: bpy.props.StringProperty(name="Truth NPZ", subtype="FILE_PATH", update=reset_treatment)
 
     ui_mode: bpy.props.EnumProperty(
         name="Mode",

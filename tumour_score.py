@@ -6,7 +6,8 @@ import numpy as np
 def sample_dose(ds, frame_uid: str, points: np.ndarray) -> np.ndarray:
     """Trilinear sampling in DICOM patient mm. Reject ambiguous or partial coverage."""
     if (
-        ds.Modality != "RTDOSE"
+        str(getattr(ds, "SOPClassUID", "1.2.840.10008.5.1.4.1.1.481.2")) != "1.2.840.10008.5.1.4.1.1.481.2"
+        or ds.Modality != "RTDOSE"
         or ds.DoseUnits != "GY"
         or ds.DoseType != "PHYSICAL"
         or ds.DoseSummationType != "PLAN"
@@ -31,7 +32,13 @@ def sample_dose(ds, frame_uid: str, points: np.ndarray) -> np.ndarray:
     elif not np.isclose(offsets[0], origin[2], rtol=0, atol=1e-5):
         raise ValueError("Ambiguous frame offset convention")
     grid = np.asarray(ds.pixel_array)
-    if grid.ndim != 3 or min(grid.shape) < 2 or len(offsets) != len(grid) or grid.min() < 0:
+    if (
+        grid.ndim != 3
+        or min(grid.shape) < 2
+        or len(offsets) != len(grid)
+        or not np.isfinite(grid).all()
+        or grid.min() < 0
+    ):
         raise ValueError("Expected a nonnegative multi-frame 3D grid")
     if offsets[0] > offsets[-1]:
         offsets, grid = offsets[::-1], grid[::-1]
@@ -55,13 +62,84 @@ def sample_dose(ds, frame_uid: str, points: np.ndarray) -> np.ndarray:
             weight = np.prod(np.where(shift, frac, 1 - frac), axis=0)
             sampled += weight * grid[tuple(base + shift)]
         result[start : start + len(x)] = sampled * scale
+    if not np.isfinite(result).all():
+        raise ValueError("Non-finite dose")
     return result
+
+
+def validate_truth(truth):
+    """Validate stored fields before using any of them as indices or weights."""
+    d = np.asarray(truth["density"])
+    if d.ndim != 3 or not d.size or max(d.shape) > 512 or d.size > 2500000:
+        raise ValueError("Invalid truth shape")
+    spacing = np.asarray(truth["spacing_mm"])
+    origin = np.asarray(truth["origin_mm"])
+    if (
+        origin.shape != (3,)
+        or not np.isfinite(origin).all()
+        or spacing.ndim
+        or not np.isfinite(spacing)
+        or spacing <= 0
+        or str(truth.get("axis_order", "xyz")) != "xyz"
+        or not str(truth["frame_uid"]).strip()
+    ):
+        raise ValueError("Invalid truth geometry")
+    for key in (
+        "density",
+        "alpha_per_gy",
+        "beta_per_gy2",
+        "vascular",
+        "po2_mmhg",
+        "perfusion",
+        "initial",
+        "omf",
+        "hypoxic_days",
+        "clonogen_fraction",
+    ):
+        if key not in truth and key not in ("density", "alpha_per_gy", "beta_per_gy2"):
+            continue
+        a = np.asarray(truth[key])
+        if (
+            a.shape != d.shape
+            or a.dtype.kind not in "fiu"
+            or not np.isfinite(a).all()
+            or a.min() < 0
+            or (key in {"density", "vascular", "initial", "omf", "perfusion", "clonogen_fraction"} and a.max() > 1)
+        ):
+            raise ValueError(f"Invalid truth field {key}")
+    for key in (
+        "microscopic",
+        "ct_mr_occult",
+        "all_occult",
+        "pet_exclusive",
+        "tissue",
+        "core",
+        "vessels",
+        "necrotic",
+        "organ",
+    ):
+        if key not in truth and key not in ("microscopic", "ct_mr_occult", "all_occult"):
+            continue
+        mask = truth[key]
+        if mask.shape != d.shape or mask.dtype != bool:
+            raise ValueError(f"Invalid truth mask {key}")
+        if key in ("microscopic", "ct_mr_occult", "all_occult", "pet_exclusive") and np.any(mask & (d == 0)):
+            raise ValueError("Disease mask extends beyond viable disease")
+    exclusive = truth["ct_mr_occult"] & ~truth["all_occult"]
+    if np.any(truth["all_occult"] & ~truth["ct_mr_occult"]) or (
+        "pet_exclusive" in truth and not np.array_equal(truth["pet_exclusive"], exclusive)
+    ):
+        raise ValueError("Inconsistent occult masks")
+    if "tissue" in truth and np.any((d > 0) & ~truth["tissue"]):
+        raise ValueError("Disease outside tissue")
+    return exclusive
 
 
 def score_plan(truth, ds, fractions: int) -> dict:
     """Density-weighted surviving fractions for equal fractions and frozen biology."""
     if not isinstance(fractions, int) or fractions < 1:
         raise ValueError("Enter the number of equal fractions")
+    exclusive = validate_truth(truth)
     active = truth["density"] > 0
     weights = truth["density"][active]
     if not weights.size:
@@ -69,9 +147,15 @@ def score_plan(truth, ds, fractions: int) -> dict:
     points = truth["origin_mm"] + np.argwhere(active) * truth["spacing_mm"]
     dose = sample_dose(ds, str(truth["frame_uid"]), points)
     survival = np.exp(-truth["alpha_per_gy"][active] * dose - truth["beta_per_gy2"][active] * dose**2 / fractions)
+    if not np.isfinite(survival).all() or np.any((survival < 0) | (survival > 1)):
+        raise ValueError("Invalid surviving fraction")
     report = {"equal_fractions": fractions, "groups": {}}
-    for group in ("all", "microscopic", "ct_mr_occult", "all_occult"):
-        use = np.ones_like(weights, dtype=bool) if group == "all" else truth[group][active]
+    for group in ("all", "microscopic", "ct_mr_occult", "all_occult", "pet_exclusive"):
+        use = (
+            np.ones_like(weights, dtype=bool)
+            if group == "all"
+            else (exclusive if group == "pet_exclusive" else truth[group])[active]
+        )
         if not use.any():
             report["groups"][group] = None
             continue

@@ -14,7 +14,12 @@ class GrowthSettings:
     vascular_base: float = 0.25
     angiogenesis: float = 0.1  # per day
     supply_mmhg: float = 40.0
-    consumption: float = 2.0  # relative to vascular supply
+    consumption: float = 2.0
+    transport_mm: float = 1.0
+    regression: float = 0.0
+    compression: float = 0.0
+    necrosis_days: float = 0.0
+    necrosis_mmhg: float = 2.0
 
 
 def _flux(field: np.ndarray, edges: list[tuple]) -> np.ndarray:
@@ -27,7 +32,17 @@ def _flux(field: np.ndarray, edges: list[tuple]) -> np.ndarray:
     return result
 
 
-def simulate(
+def simulate(*args, **kwargs):
+    """Blocking entry point for scripted experiments."""
+    job = simulate_iter(*args, **kwargs)
+    while True:
+        try:
+            next(job)
+        except StopIteration as done:
+            return done.value
+
+
+def simulate_iter(
     seed: np.ndarray,
     days: int,
     settings: GrowthSettings = GrowthSettings(),
@@ -35,7 +50,8 @@ def simulate(
     tissue: np.ndarray | None = None,
     vessels: np.ndarray | None = None,
     max_steps: int = 10000,
-) -> dict[str, np.ndarray]:
+    state=None,
+):
     """Evolve a fractional cell-density field with impermeable tissue boundaries."""
     s = settings
     if (
@@ -54,12 +70,22 @@ def simulate(
     mask = np.ones_like(cells, dtype=bool) if tissue is None else np.asarray(tissue, dtype=bool)
     if mask.shape != cells.shape or not mask.any() or np.any(cells[~mask]):
         raise ValueError("Seed must lie inside a nonempty tissue mask on the same grid")
-    vascular = mask * s.vascular_base
+    vascular = mask * float(s.vascular_base)
+    source = np.zeros_like(mask)
+    hypoxic_days = np.zeros_like(cells)
+    necrotic = np.zeros_like(mask)
+    if state is not None:
+        vascular = state["vascular"].astype(float, copy=True)
+        hypoxic_days = state["hypoxic_days"].copy()
+        necrotic = state["necrotic"].copy()
+        if any(a.shape != cells.shape for a in (vascular, hypoxic_days, necrotic)):
+            raise ValueError("Invalid continuation state")
+        mask = mask & ~necrotic
     if vessels is not None:
         source = np.asarray(vessels, dtype=bool)
-        if source.shape != cells.shape or np.any(source & ~mask):
+        if source.shape != cells.shape or np.any(source & ~(mask | necrotic)):
             raise ValueError("Vascular sources must lie inside tissue")
-        vascular[source] = 1.0
+        vascular[source & mask] = 1.0
 
     # Explicit diffusion has six neighbours. Keep the centre weight positive.
     rate = s.diffusion / s.spacing_mm**2
@@ -74,22 +100,67 @@ def simulate(
         right = (slice(None),) * axis + (slice(1, None),)
         edges.append((left, right, mask[left] & mask[right]))
 
-    def oxygen() -> np.ndarray:
-        # Local supply-demand equilibrium, then a bounded mixing step
-        # representing unresolved oxygen spread over a 1 mm scale.
-        demand = vascular + s.consumption * cells
-        fraction = np.divide(vascular, demand, out=np.zeros_like(cells), where=demand > 0)
-        fraction += _flux(fraction, edges) / (6 + s.spacing_mm**2)
-        return np.clip(fraction, 0, 1)
+    def refresh_edges():
+        for left, right, connected in edges:
+            np.logical_and(mask[left], mask[right], out=connected)
 
-    for _ in range(steps):
-        available = oxygen()
-        # Hypoxic viable cells recruit vascular capacity towards saturation.
-        signal = cells * (1 - available)
+    def oxygen():
+        # Screened diffusion of local equilibrium oxygen. Missing faces have zero flux.
+        flow = vascular / (1 + s.compression * cells)
+        demand = flow + s.consumption * cells
+        local = np.divide(flow, demand, out=np.zeros_like(cells), where=demand > 0)
+        length2 = (s.transport_mm / s.spacing_mm) ** 2
+        if not length2:
+            return flow, local
+        # Conjugate gradients for (I - L² Laplacian) p = local.
+        # The symmetric no-flux stencil is positive definite after adding I.
+        field = local.copy()
+        residual = length2 * _flux(field, edges)
+        direction = residual.copy()
+        squared = np.sum(residual**2)
+        for _ in range(512):
+            if np.max(np.abs(residual)) <= 1e-6:
+                return flow, np.clip(field, 0, 1)
+            product = direction - length2 * _flux(direction, edges)
+            alpha = squared / np.sum(direction * product)
+            field += alpha * direction
+            residual -= alpha * product
+            next_squared = np.sum(residual**2)
+            direction = residual + (next_squared / squared) * direction
+            squared = next_squared
+        raise ValueError("Oxygen solver did not converge. Reduce transport length or increase voxel size")
+
+    for step_index in range(steps):
+        _, available = oxygen()
+        # Local and neighbouring vessels seed recruitment. An isolated avascular
+        # component cannot grow vessels spontaneously.
+        support = np.clip(vascular + _flux(vascular, edges) / 6, 0, 1)
+        signal = cells * (1 - available) * support
         vascular += (1 - vascular) * (-np.expm1(-s.angiogenesis * dt * signal))
+        vascular *= np.exp(-s.regression * dt * (1 - cells))
+        vascular[source & mask] = 1
         if rate:
             cells += dt * rate * _flux(cells, edges)
         if s.proliferation:
-            # Exact local logistic reaction for frozen oxygen during this step.
             cells /= cells + (1 - cells) * np.exp(-s.proliferation * dt * available)
-    return {"density": cells, "vascular": vascular, "po2_mmhg": s.supply_mmhg * oxygen()}
+        if s.necrosis_days:
+            hypoxic = (cells > 0) & (s.supply_mmhg * available < s.necrosis_mmhg)
+            hypoxic_days[~hypoxic] = 0
+            hypoxic_days[hypoxic] += dt
+            dead = hypoxic_days >= s.necrosis_days
+            if dead.any():
+                necrotic |= dead
+                mask = mask & ~dead
+                cells[dead] = vascular[dead] = 0
+                refresh_edges()
+        yield (step_index + 1) / steps
+    flow, available = oxygen()
+    return {
+        "density": cells,
+        "vascular": vascular,
+        "perfusion": flow,
+        "po2_mmhg": s.supply_mmhg * available,
+        "hypoxic_days": hypoxic_days,
+        "necrotic": necrotic,
+        "vessels": source,
+    }

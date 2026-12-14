@@ -497,11 +497,76 @@ def _assert_tumour_study() -> None:
                 assert "error" not in result, result
             assert bpy.ops.dicomator.review_tumour() == {"FINISHED"}
             assert any(im.name.startswith("Truth density") for im in bpy.data.images)
-            p.bio_fractions = 1
+            p.bio_fractions = 30
             p.bio_dose = str(Path(tmp) / "RTDose.dcm")
+            assert p.bio_fractions == 0
+            p.bio_fractions = 1
             assert bpy.ops.dicomator.score_tumour() == {"FINISHED"}
             report = json.loads(next(root.glob("score-*.json")).read_text())
             assert np.isclose(report["groups"]["ct_mr_occult"]["mean_gy"], 1)
+
+            # Simulate two exposures, reoxygenation and regrowth with the same dose file.
+            p.bio_dynamic = True
+            p.bio_fractions = 2
+            p.bio_followup = 2
+            p.bio_clonogens = 1
+            assert bpy.ops.dicomator.score_tumour() == {"FINISHED"}
+            scores = [json.loads(f.read_text()) for f in root.glob("score-*.json")]
+            dynamic = next(r for r in scores if "course" in r)
+            assert len(dynamic["course"]["history"]) == 2
+            assert 0 <= dynamic["course"]["poisson_tcp"] <= 1
+            with np.load(root / dynamic["fields"]) as response:
+                assert response["end_density"].shape == active.shape
+                assert response["followup_density"].shape == active.shape
+
+            from DICOMator.tumour_response import compare_exports
+            case_list = Path(tmp) / "cases.json"
+            plan = {"dose": "RTDose.dcm", "fractions": 2, "interval": 1}
+            case_list.write_text(json.dumps({"samples": 2, "cases": [
+                {"id": "paired", "truth": str(root / "truth.npz"), "plans": {"A": plan, "B": plan}}
+            ]}))
+            comparison = compare_exports(case_list, Path(tmp) / "comparison.json")
+            assert comparison["results"][1]["paired_difference_5_50_95"] == [0, 0, 0]
+            p.bio_days = 0
+            p.bio_ct = p.bio_mr = p.bio_pet = 0.6
+            p.bio_binning = 2
+            p.bio_units = "GML"
+            p.bio_tracer = "FMISO"
+            assert bpy.ops.dicomator.tumour_study() == {"FINISHED"}
+            assert not p.bio_dose and p.bio_fractions == 0
+            second = Path(p.bio_truth).parent
+            with np.load(p.bio_truth) as truth:
+                assert not truth["all_occult"][truth["core"]].any()
+                pet = pydicom.dcmread(sorted((second/"images"/"PT").glob("*.dcm"))[0])
+                np.testing.assert_allclose(pet.ImagePositionPatient, truth["origin_mm"] + 1)
+                assert list(pet.PixelSpacing) == [4, 4] and pet.SUVType == "BW"
+                assert pet.FrameOfReferenceUID == str(truth["frame_uid"])
+                assert pet.NumberOfSlices == (truth["density"].shape[2]+1)//2
+
+            # Cancel while writing slices and check that staging is removed.
+            from DICOMator.tumour_tools import build_study_iter, _phantom
+            before = set(Path(tmp).iterdir())
+            job = build_study_iter(bpy.context)
+            for progress in job:
+                if progress > .8:
+                    break
+            assert set(Path(tmp).iterdir()) != before
+            job.close()
+            assert set(Path(tmp).iterdir()) == before
+
+            import bmesh
+            bm = bmesh.new()
+            bm.from_mesh(p.bio_seed.data)
+            bm.faces.remove(max(bm.faces, key=lambda f: f.normal.x))
+            bm.to_mesh(p.bio_seed.data)
+            bm.free()
+            p.bio_seed.data.update()
+            try:
+                _phantom(bpy.context, p)
+            except ValueError as error:
+                assert "non-manifold" in str(error)
+            else:
+                raise AssertionError("Open tumour seed was accepted")
     finally:
         DICOMator.unregister()
 

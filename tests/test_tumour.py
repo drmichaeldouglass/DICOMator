@@ -135,3 +135,143 @@ def test_surviving_fraction():
     assert result["all"]["surviving_fraction"] == pytest.approx(np.exp(-0.3 * 4 - 0.03 * 8))
     assert result["microscopic"]["initial_share"] == pytest.approx(1 / 7)
     assert result["all_occult"] is None
+
+
+def test_float32_cutoff_and_resolution_convergence():
+    cells = np.full((5, 5, 5), 0.6)
+    limit = float(np.float32(0.6))
+    assert not imaging.below(cells, limit).any()
+    images = imaging.observations(cells, cells > 0, 2, (limit,) * 3, 0, 42)
+    assert np.all(images["CT"] == 53) and np.all(images["MR"] == 170)
+    assert images["PT"].mean() == pytest.approx(640, rel=0.03)
+    mass = []
+    for spacing in [1, 2, 4]:
+        axis = np.arange(-20, 21, spacing)
+        x, y, z = np.meshgrid(axis, axis, axis, indexing="ij")
+        core = x * x + y * y + z * z <= 36
+        halo = imaging.infiltrate(core, np.ones_like(core), spacing, 8, 0.02)
+        mass.append(halo[~core].sum() * spacing**3)
+    np.testing.assert_allclose(mass, mass[0], rtol=0.12)
+
+
+@pytest.mark.parametrize("base", [0, 1])
+def test_integer_vascular_and_necrosis(base):
+    cells = np.full((3, 3, 3), 0.5)
+    result = growth.simulate(cells, 3, growth.GrowthSettings(vascular_base=base, necrosis_days=2))
+    assert np.all(result["vascular"] == base)
+    assert np.all(result["necrotic"] == (base == 0))
+    if base == 0:
+        assert not result["density"].any()
+
+
+def test_oxygen_transport_and_vascular_compression():
+    cells = np.ones((9, 3, 3))
+    vessels = np.zeros_like(cells, bool)
+    vessels[0] = True
+    result = growth.simulate(cells, 0, growth.GrowthSettings(vascular_base=0, compression=1), vessels=vessels)
+    assert result["perfusion"][0, 0, 0] == 0.5
+    assert np.all(np.diff(result["po2_mmhg"][:, 1, 1]) < 0)
+    assert result["po2_mmhg"].sum() == pytest.approx(9 * 40 * 0.5 / 2.5, abs=0.001)
+
+
+def test_pet_count_scaling_and_units():
+    d = np.zeros((24, 24, 24))
+
+    def image(**kw):
+        return imaging.observations(d, np.ones_like(d, bool), 2, (0.1,) * 3, 0, 42, settings=imaging.PETSettings(**kw))[
+            "PT"
+        ]
+
+    assert image().mean() == pytest.approx(100, rel=0.01)
+    binned = image(binning=2, duration=2)
+    assert binned.shape == (12, 12, 12)
+    assert binned.mean() == pytest.approx(1600, rel=0.01)
+    np.testing.assert_allclose(image(units="BQML"), image() * 25)
+    np.testing.assert_allclose(image(units="GML"), image() / 100)
+    assert image(attenuation_per_mm=0.01).mean() < 100
+    assert image(scatter=0.2).mean() > 110
+    assert image(correlation_mm=4).std() < image().std()
+    impulse = np.zeros_like(d)
+    impulse[12, 12, 12] = 1
+    blurred = imaging._blur(impulse, 10, 5)
+    assert blurred[11, 12, 12] > 0.01
+    assert blurred.sum() == pytest.approx(1)
+
+
+def test_hypoxia_contrast_and_organ():
+    d = np.full((2, 1, 1), 0.5)
+    bio = dict(perfusion=np.ones_like(d), po2_mmhg=np.array([0, 40]).reshape(d.shape))
+    for tracer in ["FMISO", "FAZA", "FDG", "FET", "CUSTOM"]:
+        s = imaging.PETSettings(tracer=tracer, organ_ratio=2)
+        field = imaging.concentration(d, d > 0, 0.01, s, bio)
+        if tracer in ("FMISO", "FAZA", "FDG"):
+            assert field[0] > field[1]
+        assert np.all(imaging.concentration(d, d > 0, 1, s, bio, d > 0) == 5000)
+
+
+def _case():
+    import json
+    from dataclasses import asdict
+
+    ds = dose()
+    ds.SOPInstanceUID = "1.2.3.4"
+    ds.pixel_array[:] = 40
+    d = np.full((2, 2, 2), 0.1)
+    s = growth.GrowthSettings(spacing_mm=1, diffusion=0, proliferation=0, angiogenesis=0)
+    fields = growth.simulate(d, 0, s)
+    truth = dict(
+        **fields,
+        **maps(fields["po2_mmhg"], oer_max=1),
+        origin_mm=np.array([-1, 2, 7]),
+        spacing_mm=1,
+        frame_uid="1.2.3",
+        axis_order="xyz",
+        tissue=d > 0,
+        clonogen_fraction=np.ones_like(d),
+        microscopic=d > 0,
+        ct_mr_occult=d > 0,
+        all_occult=d < 0,
+        growth_settings=json.dumps(asdict(s)),
+        parameters=json.dumps(dict(bio_alpha=0.3, bio_beta=0.03, bio_half=3, bio_oer=1)),
+    )
+    return truth, ds
+
+
+@pytest.mark.parametrize(
+    "key,bad",
+    [
+        ("alpha_per_gy", -1),
+        ("beta_per_gy2", np.nan),
+        ("density", 2),
+        ("microscopic", 1),
+        ("spacing_mm", 0),
+        ("axis_order", "zyx"),
+        ("density", np.ones((3, 2, 2))),
+    ],
+)
+def test_invalid_truth(key, bad):
+    truth, ds = _case()
+    truth[key] = np.full((2, 2, 2), bad) if np.isscalar(bad) and key not in ("axis_order", "spacing_mm") else bad
+    with pytest.raises(ValueError):
+        score.score_plan(truth, ds, 2)
+
+
+def test_course_fractionation_and_cohort():
+    response = load_module("tumour_response")
+    truth, ds = _case()
+    static = score.score_plan(truth, ds, 2)["groups"]
+    assert static["pet_exclusive"] == static["all"]
+    result = response.course(truth, [(0, ds, 0.5), (1, ds, 0.5)], followup=2, clonogens_mm3=10, return_fields=True)
+    sf = static["all"]["surviving_fraction"]
+    assert result["end_burden_ratio"] == pytest.approx(sf)
+    assert result["followup_burden_ratio"] == pytest.approx(sf)
+    assert result["poisson_tcp"] == pytest.approx(np.exp(-8 * sf))
+    assert result["return_to_baseline_day"] is None
+    assert np.allclose(result["end_density"], 0.1 * sf)
+    assert np.all(truth["density"] == 0.1)
+    unequal = response.course(truth, [(0, ds, 0.25), (1, ds, 0.75)])
+    assert unequal["end_burden_ratio"] == pytest.approx(np.exp(-0.3 * 4 - 0.03 * 10))
+    cases = [("A", truth, dict(first=(ds, 2, 1), second=(ds, 2, 1)))]
+    a, b = response.paired_cohort(cases, samples=3)["results"]
+    assert a["burden_ratios"] == b["burden_ratios"]
+    assert np.std(a["burden_ratios"]) > 0

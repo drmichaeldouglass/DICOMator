@@ -27,8 +27,9 @@ for _module_name in (
     "radiosensitivity",
     "tumour_imaging",
     "tumour_score",
-    "tumour_tools",
+    "tumour_response",
     "operators",
+    "tumour_tools",
     "panels",
 ):
     _qualified_name = f"{__name__}.{_module_name}"
