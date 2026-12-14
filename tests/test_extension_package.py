@@ -31,6 +31,8 @@ PACKAGED_ENTRIES = frozenset({
     "tumour_score.py",
     "tumour_response.py",
     "tumour_tools.py",
+    "studio.py",
+    "viewer.py",
     "operators.py",
     "panels.py",
     "properties.py",

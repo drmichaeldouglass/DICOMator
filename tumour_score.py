@@ -3,7 +3,7 @@
 import numpy as np
 
 
-def sample_dose(ds, frame_uid: str, points: np.ndarray) -> np.ndarray:
+def sample_dose(ds, frame_uid: str, points: np.ndarray, *, display=False) -> np.ndarray:
     """Trilinear sampling in DICOM patient mm. Reject ambiguous or partial coverage."""
     if (
         str(getattr(ds, "SOPClassUID", "1.2.840.10008.5.1.4.1.1.481.2")) != "1.2.840.10008.5.1.4.1.1.481.2"
@@ -47,11 +47,11 @@ def sample_dose(ds, frame_uid: str, points: np.ndarray) -> np.ndarray:
     result = np.empty(len(points))
     for start in range(0, len(points), 65536):
         x, y, z = points[start : start + 65536].T
-        if np.any((z < offsets[0] - 1e-5) | (z > offsets[-1] + 1e-5)):
-            raise ValueError("Dose grid misses disease. Extend grid coverage")
+        outside = (z < offsets[0] - 1e-5) | (z > offsets[-1] + 1e-5)
         coords = np.array([np.interp(z, offsets, np.arange(len(grid))), (y - origin[1]) / dy, (x - origin[0]) / dx])
         high = np.array(grid.shape)[:, None] - 1
-        if np.any((coords < -1e-5) | (coords > high + 1e-5)):
+        outside |= np.any((coords < -1e-5) | (coords > high + 1e-5), axis=0)
+        if outside.any() and not display:
             raise ValueError("Dose grid misses disease. Extend grid coverage")
         coords = np.clip(coords, 0, high)
         base = np.minimum(coords.astype(int), high - 1)
@@ -61,9 +61,12 @@ def sample_dose(ds, frame_uid: str, points: np.ndarray) -> np.ndarray:
             shift = np.array(corner)[:, None]
             weight = np.prod(np.where(shift, frac, 1 - frac), axis=0)
             sampled += weight * grid[tuple(base + shift)]
-        result[start : start + len(x)] = sampled * scale
-    if not np.isfinite(result).all():
-        raise ValueError("Non-finite dose")
+        sampled *= scale
+        if not np.isfinite(sampled).all():
+            raise ValueError("Non-finite dose")
+        if display:
+            sampled[outside] = np.nan
+        result[start : start + len(x)] = sampled
     return result
 
 

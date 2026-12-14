@@ -281,7 +281,11 @@ def export_voxel_grid_to_dicom_iter(
                 sequence = MR_SEQUENCE_PARAMETERS.get(
                     mr_weighting, MR_SEQUENCE_PARAMETERS[MODALITY_MRI_T1]
                 )
-                dataset.ScanningSequence = 'SE'
+                dataset.ScanningSequence = {"FLAIR": ["IR","SE"], "DWI": ["EP","SE"]}.get(mr_weighting,"SE")
+                if mr_weighting == "FLAIR":
+                    dataset.InversionTime = "2500"
+                if mr_weighting in {"FLAIR","DWI","T1C"}:
+                    dataset.ProtocolName = f"Synthetic {mr_weighting} contrast"
                 dataset.SequenceVariant = sequence['SequenceVariant']
                 dataset.ScanOptions = ''
                 dataset.MRAcquisitionType = '3D'
