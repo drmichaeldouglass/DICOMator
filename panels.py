@@ -636,7 +636,67 @@ class VIEW3D_PT_dicomator_artifacts(Panel):
             motion_box.prop(props, "motion_severity")
 
 
+class VIEW3D_PT_dicomator_tumour(Panel):
+    bl_label = "Tumour Research"
+    bl_idname = "VIEW3D_PT_dicomator_tumour"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "DICOMator"
+    bl_parent_id = "VIEW3D_PT_dicomator_panel"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context) -> None:
+        layout = self.layout
+        props = context.scene.dicomator_props
+        layout.label(text="Synthetic research only", icon="INFO")
+        box = layout.box()
+        box.label(text="Disease and invasion")
+        box.prop(props, "bio_tissue")
+        box.prop(props, "bio_seed")
+        box.prop(props, "bio_spacing")
+        box.prop(props, "bio_days")
+        box.prop(props, "bio_extent")
+        box.prop(props, "bio_fraction")
+        box.prop(props, "bio_micro")
+        box.prop(props, "bio_diffusion")
+        box.prop(props, "bio_growth")
+        box = layout.box()
+        box.label(text="Vasculature and oxygen")
+        box.prop(props, "bio_vessels")
+        box.prop(props, "bio_base")
+        box.prop(props, "bio_angio")
+        box.prop(props, "bio_supply")
+        box.prop(props, "bio_consumption")
+        box = layout.box()
+        box.label(text="Radiosensitivity")
+        box.prop(props, "bio_alpha")
+        box.prop(props, "bio_beta")
+        box.prop(props, "bio_oer")
+        box.prop(props, "bio_half")
+        box = layout.box()
+        box.label(text="Signal cutoffs and PET")
+        box.prop(props, "bio_ct")
+        box.prop(props, "bio_mr")
+        box.prop(props, "bio_pet")
+        box.prop(props, "bio_fwhm")
+        box.prop(props, "bio_rng")
+        layout.prop(props, "export_directory")
+        layout.operator("dicomator.tumour_study")
+        box = layout.box()
+        box.label(text="Unblinded review")
+        box.prop(props, "bio_truth")
+        box.prop(props, "bio_field")
+        box.prop(props, "bio_slice")
+        box.operator("dicomator.review_tumour")
+        box = layout.box()
+        box.label(text="Cell survival only")
+        box.prop(props, "bio_dose")
+        box.prop(props, "bio_fractions")
+        box.operator("dicomator.score_tumour")
+
+
 __all__ = [
+    "VIEW3D_PT_dicomator_tumour",
     "VIEW3D_PT_dicomator_panel",
     "VIEW3D_PT_dicomator_selection_info",
     "VIEW3D_PT_dicomator_per_object_hu",

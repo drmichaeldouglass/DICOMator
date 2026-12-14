@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "dicomator"
-version = "4.1.1"
+version = "4.2.0"
 name = "DICOMator"
 tagline = "Create synthetic CT, MR, DRR and radiotherapy DICOM data"
 maintainer = "Michael Douglass"
@@ -22,7 +22,7 @@ wheels = [
 
 # DICOMator writes only to a folder explicitly selected by the user.
 [permissions]
-files = "Write DICOM exports to user-selected folders"
+files = "Read selected plan and truth files and write research exports"
 
 [build]
 # Supplying this list *replaces* Blender's built-in default exclude list, so
