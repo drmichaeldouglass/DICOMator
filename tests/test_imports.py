@@ -20,6 +20,11 @@ MODULES = [
     "rtstruct_export",
     "voxelization",
     "properties",
+    "tumour_growth",
+    "radiosensitivity",
+    "tumour_imaging",
+    "tumour_score",
+    "tumour_tools",
     "operators",
     "panels",
 ]

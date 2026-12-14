@@ -25,6 +25,11 @@ PACKAGED_ENTRIES = frozenset({
     "constants.py",
     "dicom_export.py",
     "drr.py",
+    "tumour_growth.py",
+    "radiosensitivity.py",
+    "tumour_imaging.py",
+    "tumour_score.py",
+    "tumour_tools.py",
     "operators.py",
     "panels.py",
     "properties.py",
@@ -74,7 +79,7 @@ def test_manifest_has_submission_metadata():
     assert manifest["license"] == ["SPDX:GPL-3.0-or-later"]
     assert manifest["website"].startswith("https://")
     assert manifest["permissions"] == {
-        "files": "Write DICOM exports to user-selected folders"
+        "files": "Read selected plan and truth files and write research exports"
     }
 
 

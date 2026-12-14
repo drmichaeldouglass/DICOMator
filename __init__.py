@@ -23,6 +23,11 @@ for _module_name in (
     "rtdose_export",
     "rtstruct_export",
     "properties",
+    "tumour_growth",
+    "radiosensitivity",
+    "tumour_imaging",
+    "tumour_score",
+    "tumour_tools",
     "operators",
     "panels",
 ):
@@ -45,10 +50,12 @@ from .artifacts import (
 from .constants import DICOM_OBJECT_TYPE_ITEMS, MATERIAL_ITEMS, MAX_HU_VALUE, MIN_HU_VALUE, ROI_TYPE_ITEMS
 from .dicom_export import export_projection_to_dicom, export_voxel_grid_to_dicom
 from .drr import generate_drr_from_hu_volume, resolve_drr_detector_size
+from .tumour_tools import DICOMATOR_OT_tumour_study, DICOMATOR_OT_score_tumour, DICOMATOR_OT_review_tumour
 from .operators import DICOMATOR_OT_export_dicom
 from .rtdose_export import export_rtdose_to_dicom
 from .rtstruct_export import export_rtstruct_to_dicom
 from .panels import (
+    VIEW3D_PT_dicomator_tumour,
     VIEW3D_PT_dicomator_artifacts,
     VIEW3D_PT_dicomator_export_settings,
     VIEW3D_PT_dicomator_panel,
@@ -62,7 +69,11 @@ from .voxelization import voxelize_mesh, voxelize_objects_to_dose, voxelize_obje
 classes = (
     DICOMATOR_PG_properties,
     DICOMATOR_OT_export_dicom,
+    DICOMATOR_OT_tumour_study,
+    DICOMATOR_OT_score_tumour,
+    DICOMATOR_OT_review_tumour,
     VIEW3D_PT_dicomator_panel,
+    VIEW3D_PT_dicomator_tumour,
     VIEW3D_PT_dicomator_per_object_hu,
     VIEW3D_PT_dicomator_export_settings,
     VIEW3D_PT_dicomator_artifacts,

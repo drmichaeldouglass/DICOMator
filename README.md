@@ -11,6 +11,7 @@ Blender add-on that converts selected mesh objects into DICOM outputs for synthe
 
 ## Contents
 
+- [Tumour Research](#tumour-research)
 - [Examples](#examples)
 - [Setup](#setup)
 - [Quick start: your first CT series](#quick-start-your-first-ct-series)
@@ -24,6 +25,27 @@ Blender add-on that converts selected mesh objects into DICOM outputs for synthe
 - [Troubleshooting](#troubleshooting)
 - [Repository layout](#repository-layout)
 - [Development and testing](#development-and-testing)
+
+## Tumour Research
+
+This independent research panel generates a matched, synthetic CT/MR/PET study with hidden microscopic disease. It uses its own simplified tissue intensities, cutoffs and resolution. The standard export panel's materials, selection, 4D and artefact settings do not apply. Keep all exports in an isolated research environment. No clinical use or overall survival prediction.
+
+### First phantom
+
+1. Set scene Unit Scale to 1.0. Use a closed tissue mesh (for example a 100 mm sphere) and a separate smaller closed seed inside it (for example an off-centre 12 mm sphere). Optionally add an internal vascular source mesh. The evaluated geometry includes modifiers.
+2. Under **DICOMator → Tumour Research** assign these objects explicitly. Choose an export folder and start with the defaults. **Simulate and export CT, MR, PET** runs synchronously. Use coarse voxels first. Grids are limited to 512 samples per axis, 2.5 million voxels and a bounded step budget.
+3. Each run creates a unique SYN folder. Give planners only the images folder. For a paired comparison plan first with CT and MR, then add PET on the same case. Keep the hidden truth and previews separate until plans are locked. Check orientation, scale, overlays and frame linkage before analysis. RayStation interoperability needs local verification.
+4. For unblinded review select the truth NPZ, field and axial position. **Load slice in Images** creates a grayscale Blender image. Select it in the Image Editor if none is open. Intensities are divided by the field maximum for display. Use the original arrays for measurements.
+5. Export each plan's total physical RTDOSE in Gy. Select the file, enter the actual equal fraction count and press **Score synthetic plan**. Each run writes a separate JSON beside truth.npz. Compare residual_relative_to_total for the same case across plans. The microscopic and occult groups can overlap. Empty groups are null.
+
+### Model and limitations
+
+- Arrays use x,y,z in DICOMator's world axes. origin_mm is the first voxel centre and spacing_mm is isotropic. The NPZ stores the input seed mask, initial density, tissue, final fields, frame UID, numerical parameters and masks. Use numpy.load with allow_pickle=False.
+- Seed density starts at 0.6 of carrying capacity. A six-connected, exponentially declining halo follows paths inside tissue, with grid-direction bias. Extents below one voxel give no halo. Density evolves by conservative diffusion and oxygen-modulated logistic growth. Days = 0 preserves the initial condition. Microscopic means positive density below a user cutoff, not individually resolved cells.
+- Vascular capacity V increases at rate k × density × (1 − relative oxygen) × (1 − V). The optional vascular mesh sets V to one. Oxygen uses V / (V + demand × density), zero for zero supply, then one bounded neighbour mixing step and supply pressure scaling. This is a phenomenological angiogenesis proxy without explicit capillaries, flow or necrosis.
+- For pressure p, OMF = (p + K/OERmax)/(p + K). Effective α and β are the oxic inputs multiplied by OMF and OMF² respectively. These are illustrative tumour response fields. Outside tissue all fields are zero. The simple models are inspired by [glioma growth modelling](https://pmc.ncbi.nlm.nih.gov/articles/PMC3398690/) and [oxygen-dependent LQ modelling](https://pmc.ncbi.nlm.nih.gov/articles/PMC7425994/). Parameters are uncalibrated.
+- Each cutoff gates the local tumour contribution. CT and MR use a uniform tissue baseline plus linear contrast, subject to integer rounding. PET uses a count background, linear uptake, Gaussian resolution loss and seeded Poisson noise. PT exports use CNTS, without SUV or tracer kinetics. A below-cutoff location can still receive PET spill-in. The masks describe signal inputs, not observer performance.
+- Scoring uses trilinear interpolation for identity-oriented axial grids in the same frame, including nonuniform or reversed slice spacing. It rejects incomplete disease coverage. Check the chosen fraction count and dose manually. Only use equal identical fractions. For total D and n fractions the model averages exp(−αD − βD²/n) weighted by initial pre-irradiation density. No repopulation, treatment-time reoxygenation, variable fraction delivery or patient outcome model is included. Smaller simulated residual burden does not establish an overall survival advantage.
 
 ## Examples
 

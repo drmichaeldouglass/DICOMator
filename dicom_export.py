@@ -135,7 +135,7 @@ def export_voxel_grid_to_dicom_iter(
     generate_uid = shared_constants.generate_uid
 
     modality = str(dicom_modality or "CT").upper()
-    if modality not in {"CT", "MR"}:
+    if modality not in {"CT", "MR", "PT"}:
         modality = "CT"
 
     try:
@@ -187,7 +187,11 @@ def export_voxel_grid_to_dicom_iter(
     }
 
     slice_sop_instance_uids: list[str] = []
-    storage_uid = pydicom.uid.CTImageStorage if modality == "CT" else pydicom.uid.MRImageStorage
+    storage_uid = {
+        "CT": pydicom.uid.CTImageStorage,
+        "MR": pydicom.uid.MRImageStorage,
+        "PT": pydicom.uid.PositronEmissionTomographyImageStorage,
+    }[modality]
 
     for index in range(num_slices):
         slice_data = hu_grid[:, :, index]
@@ -307,7 +311,23 @@ def export_voxel_grid_to_dicom_iter(
                 dataset.RescaleIntercept = format_ds(0.0)
                 dataset.RescaleSlope = format_ds(1.0)
                 dataset.RescaleType = 'HU'
-            if modality == "MR":
+            if modality == "PT":
+                dataset.ImageType = ["DERIVED", "PRIMARY"]
+                dataset.SeriesType = ["STATIC", "IMAGE"]
+                dataset.Units = "CNTS"
+                dataset.CountsSource = "EMISSION"
+                dataset.NumberOfSlices = num_slices
+                dataset.ImageIndex = index + 1
+                dataset.DecayCorrection = "NONE"
+                dataset.CorrectedImage = ""
+                dataset.RadiopharmaceuticalInformationSequence = []
+                dataset.FrameReferenceTime = "0"
+                dataset.ActualFrameDuration = 1000
+                dataset.RescaleIntercept = "0"
+                dataset.RescaleSlope = "1"
+                dataset.WindowCenter = 350
+                dataset.WindowWidth = 700
+            elif modality == "MR":
                 dataset.WindowCenter = 128
                 dataset.WindowWidth = 256
             else:

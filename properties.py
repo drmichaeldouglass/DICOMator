@@ -63,6 +63,90 @@ def update_object_material(self, context: bpy.types.Context) -> None:
 class DICOMATOR_PG_properties(bpy.types.PropertyGroup):
     """Properties exposed in the DICOMator UI."""
 
+    bio_tissue: bpy.props.PointerProperty(name="Tissue domain", type=bpy.types.Object)
+    bio_seed: bpy.props.PointerProperty(name="Tumour seed", type=bpy.types.Object)
+    bio_vessels: bpy.props.PointerProperty(name="Vascular sources (optional)", type=bpy.types.Object)
+    bio_spacing: bpy.props.FloatProperty(
+        name="Voxel size (mm)", default=2.0, min=0.5, max=10,
+    )
+    bio_days: bpy.props.IntProperty(
+        name="Days", default=14, min=0, max=365,
+    )
+    bio_extent: bpy.props.FloatProperty(
+        name="Initial halo (mm)", default=8.0, min=0, max=100,
+    )
+    bio_fraction: bpy.props.FloatProperty(
+        name="Halo density", default=0.02, min=0, max=0.5,
+    )
+    bio_micro: bpy.props.FloatProperty(
+        name="Microscopic cutoff", default=0.05, min=0, max=1,
+    )
+    bio_diffusion: bpy.props.FloatProperty(
+        name="Invasion (mm²/day)", default=0.2, min=0, max=10,
+    )
+    bio_growth: bpy.props.FloatProperty(
+        name="Growth (/day)", default=0.08, min=0, max=2,
+    )
+    bio_base: bpy.props.FloatProperty(
+        name="Baseline vascular fraction", default=0.25, min=0, max=1,
+    )
+    bio_angio: bpy.props.FloatProperty(
+        name="Angiogenesis (/day)", default=0.1, min=0, max=2,
+    )
+    bio_supply: bpy.props.FloatProperty(
+        name="Supply pO₂ (mmHg)", default=40.0, min=0.1, max=150,
+    )
+    bio_consumption: bpy.props.FloatProperty(
+        name="Relative oxygen demand", default=2.0, min=0, max=20,
+    )
+    bio_alpha: bpy.props.FloatProperty(
+        name="Oxic α (/Gy)", default=0.3, min=0, max=5,
+    )
+    bio_beta: bpy.props.FloatProperty(
+        name="Oxic β (/Gy²)", default=0.03, min=0, max=1,
+    )
+    bio_oer: bpy.props.FloatProperty(
+        name="Maximum OER", default=3.0, min=1, max=5,
+    )
+    bio_half: bpy.props.FloatProperty(
+        name="Half-response (mmHg)", default=3.0, min=0.01, max=100,
+    )
+    bio_ct: bpy.props.FloatProperty(
+        name="CT cutoff", default=0.3, min=0, max=1,
+    )
+    bio_mr: bpy.props.FloatProperty(
+        name="MR cutoff", default=0.12, min=0, max=1,
+    )
+    bio_pet: bpy.props.FloatProperty(
+        name="PET cutoff", default=0.01, min=0, max=1,
+    )
+    bio_fwhm: bpy.props.FloatProperty(
+        name="PET FWHM (mm)", default=5.0, min=0, max=20,
+    )
+    bio_rng: bpy.props.IntProperty(
+        name="PET noise seed", default=42, min=0, max=2147483647,
+    )
+    bio_fractions: bpy.props.IntProperty(
+        name="Equal fractions", default=0, min=0, max=200,
+    )
+    bio_field: bpy.props.EnumProperty(
+        name="Truth field",
+        items=[
+            ("density", "Tumour density", ""),
+            ("vascular", "Vascular fraction", ""),
+            ("po2_mmhg", "Oxygen (mmHg)", ""),
+            ("omf", "Oxygen modification factor", ""),
+            ("alpha_per_gy", "Effective α", ""),
+            ("beta_per_gy2", "Effective β", ""),
+            ("microscopic", "Microscopic disease", ""),
+            ("ct_mr_occult", "Below CT and MR cutoffs", ""),
+            ("all_occult", "Below all cutoffs", ""),
+        ],
+    )
+    bio_slice: bpy.props.FloatProperty(name="Axial position (%)", min=0, max=100, default=50)
+    bio_dose: bpy.props.StringProperty(name="PLAN RTDOSE", subtype="FILE_PATH")
+    bio_truth: bpy.props.StringProperty(name="Truth NPZ", subtype="FILE_PATH")
+
     ui_mode: bpy.props.EnumProperty(
         name="Mode",
         description=(

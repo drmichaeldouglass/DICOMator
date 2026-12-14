@@ -452,6 +452,60 @@ def _assert_export_regressions() -> None:
         DICOMator.unregister()
 
 
+def _assert_tumour_study() -> None:
+    """Exercise the real operators, all three image series and dose read-back."""
+    import json
+
+    DICOMator.register()
+    try:
+        p = bpy.context.scene.dicomator_props
+        bpy.ops.mesh.primitive_cube_add(size=0.04)
+        p.bio_tissue = bpy.context.object
+        p.bio_tissue.scale.y = 0.8
+        bpy.ops.mesh.primitive_cube_add(size=0.008, location=(0.004, 0, 0))
+        p.bio_seed = bpy.context.object
+        p.bio_days = 2
+        with tempfile.TemporaryDirectory() as tmp:
+            p.export_directory = tmp
+            assert bpy.ops.dicomator.tumour_study() == {"FINISHED"}
+            root = Path(p.bio_truth).parent
+            with np.load(p.bio_truth) as truth:
+                assert truth["ct_mr_occult"].any()
+                assert truth["microscopic"].any()
+                active = truth["density"] > 0
+                frame = str(truth["frame_uid"])
+                first = truth["origin_mm"]
+                assert json.loads(str(truth["parameters"]))["bio_days"] == 2
+                study_ids = set()
+                for modality in ("CT", "MR", "PT"):
+                    files = sorted((root / "images" / modality).glob("*.dcm"))
+                    assert len(files) == active.shape[2]
+                    ds = pydicom.dcmread(files[0])
+                    study_ids.add(ds.StudyInstanceUID)
+                    assert ds.Modality == modality and ds.FrameOfReferenceUID == frame
+                    assert ds.SyntheticData == "YES"
+                    assert np.allclose(ds.ImagePositionPatient, first)
+                    assert ds.pixel_array.T.shape == active.shape[:2]
+                    if modality == "PT":
+                        assert ds.SOPClassUID == pydicom.uid.PositronEmissionTomographyImageStorage
+                        assert ds.Units == "CNTS" and ds.ImageIndex == 1
+                assert len(study_ids) == 1
+                result = DICOMator.export_rtdose_to_dicom(
+                    np.ones(active.shape, dtype=np.float32), (0.002,) * 3,
+                    Vector((first - 1) / 1000), tmp, frame_of_reference_uid=frame,
+                )
+                assert "error" not in result, result
+            assert bpy.ops.dicomator.review_tumour() == {"FINISHED"}
+            assert any(im.name.startswith("Truth density") for im in bpy.data.images)
+            p.bio_fractions = 1
+            p.bio_dose = str(Path(tmp) / "RTDose.dcm")
+            assert bpy.ops.dicomator.score_tumour() == {"FINISHED"}
+            report = json.loads(next(root.glob("score-*.json")).read_text())
+            assert np.isclose(report["groups"]["ct_mr_occult"]["mean_gy"], 1)
+    finally:
+        DICOMator.unregister()
+
+
 def main() -> None:
     assert constants.ensure_pydicom_available(), constants.get_pydicom_error()
     _assert_failed_registration_rolls_back()
@@ -466,6 +520,7 @@ def main() -> None:
     _assert_mr_export_is_non_negative_in_a_shared_folder()
     _assert_marker_bound_drr_export()
     _assert_export_regressions()
+    _assert_tumour_study()
     print(f"DICOMator Blender smoke test passed in Blender {bpy.app.version_string}")
 
 
