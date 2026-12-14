@@ -309,8 +309,8 @@ def test_suppressible_settings_cover_every_gated_feature():
 
 def test_panel_mode_label_matches_the_enum_item():
     assert panels._mode_label(_props(ui_mode=BASIC)) == "Basic"
-    assert panels._mode_label(_props(ui_mode=INTERMEDIATE)) == "Intermediate"
-    assert panels._mode_label(_props(ui_mode=ADVANCED)) == "Advanced"
+    assert panels._mode_label(_props(ui_mode=INTERMEDIATE)) == "Advanced"
+    assert panels._mode_label(_props(ui_mode=ADVANCED)) == "Research"
 
 
 def _stage_rng_draws(stage) -> np.ndarray:

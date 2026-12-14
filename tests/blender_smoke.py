@@ -513,6 +513,13 @@ def _assert_tumour_study() -> None:
             assert bpy.ops.dicomator.score_tumour() == {"FINISHED"}
             scores = [json.loads(f.read_text()) for f in root.glob("score-*.json")]
             dynamic = next(r for r in scores if "course" in r)
+            assert bpy.ops.dicomator.studio(action="COMPARE")=={"FINISHED"}
+            assert json.loads(p.comparison)["fractions"]==[1,2]
+            assert p.view_plan=="B"
+            from DICOMator.viewer import load_volumes
+            loaded=load_volumes(p)
+            assert loaded["end_density"].shape == active.shape
+            assert np.isclose(np.nanmax(loaded["dose"]),1)
             assert len(dynamic["course"]["history"]) == 2
             assert 0 <= dynamic["course"]["poisson_tcp"] <= 1
             with np.load(root / dynamic["fields"]) as response:
@@ -571,6 +578,78 @@ def _assert_tumour_study() -> None:
         DICOMator.unregister()
 
 
+def _assert_research_workspace() -> None:
+    """Exercise saved presets, acquisition reuse, geometry and locked preview pixels."""
+    import json
+    import hashlib
+    from DICOMator import studio, viewer
+
+    DICOMator.register()
+    try:
+        p = bpy.context.scene.dicomator_props
+        assert studio.ALLOWED <= set(p.bl_rna.properties.keys())
+        bpy.ops.mesh.primitive_cube_add(size=0.04)
+        p.bio_tissue = bpy.context.object
+        bpy.ops.mesh.primitive_cube_add(size=0.008, location=(0.004, 0, 0))
+        p.bio_seed = bpy.context.object
+        p.bio_vessels = p.bio_organ = None
+        p.tumour_model = "GBM"
+        assert bpy.ops.dicomator.studio(action="MODEL") == {"FINISHED"}
+        p.bio_days = 2
+        p.config_scope = "FULL"
+        p.config_name = "Test biology"
+        assert bpy.ops.dicomator.studio(action="SAVE") == {"FINISHED"}
+        p.bio_days = 1
+        assert bpy.ops.dicomator.studio(action="RESTORE", key=p.config_name) == {"FINISHED"}
+        assert p.bio_days == 2
+        with tempfile.TemporaryDirectory() as tmp:
+            p.export_directory = tmp
+            assert bpy.ops.dicomator.stage(action="VALIDATE") == {"FINISHED"}
+            assert bpy.ops.dicomator.stage(action="SIMULATE") == {"FINISHED"}
+            original = Path(p.bio_truth)
+            digest = hashlib.sha256(original.read_bytes()).digest()
+            assert not (original.parent / "images").exists()
+            assert p.workflow == "IMAGING" and p.image_source == "STUDY"
+            p.protocol = "FET"
+            assert bpy.ops.dicomator.studio(action="PROTOCOL") == {"FINISHED"}
+            assert p.bio_tracer == "FET" and not p.acquire_ct
+            p.acquire_ct = p.acquire_mr = True
+            p.bio_binning = 2
+            p.bio_units = "CNTS"
+            p.imaging_modality = "FLAIR"
+            p.study_noise = 25
+            p.study_rings = True
+            assert bpy.ops.dicomator.stage(action="PREVIEW") == {"FINISHED"}
+            acq = Path(p.bio_truth)
+            assert acq != original
+            volumes = viewer.load_volumes(p)
+            assert volumes["PT"].shape == volumes["density"].shape
+            with np.load(original) as base:
+                np.testing.assert_equal(volumes["density"], base["density"])
+                assert volumes["frame_uid"] == base["frame_uid"]
+            p.bio_units = "GML"
+            p.imaging_modality = "DWI"
+            assert bpy.ops.dicomator.stage(action="EXPORT") == {"FINISHED"}
+            folder = acq.parent / "images"
+            pt = pydicom.dcmread(sorted((folder / "PT").glob("*.dcm"))[0])
+            assert pt.Units == "CNTS"
+            assert pt.FrameOfReferenceUID == str(volumes["frame_uid"])
+            assert pt.StudyInstanceUID == str(volumes["study_uid"])
+            assert pt.PixelSpacing == [4, 4]
+            mr = pydicom.dcmread(sorted((folder / "MR").glob("*.dcm"))[0])
+            assert mr.InversionTime == 2500
+            with np.load(acq.parent / "observations.npz") as raw:
+                np.testing.assert_array_equal(pt.pixel_array.T, raw["PT"][:, :, 0])
+            assert bpy.ops.dicomator.stage(action="PREVIEW") == {"FINISHED"}
+            assert Path(p.bio_truth) != acq and (folder / "PT").exists()
+            assert hashlib.sha256(original.read_bytes()).digest() == digest
+            assert str(original) in json.loads(p.case_history)
+            assert bpy.ops.dicomator.studio(action="REOPEN", key=str(original)) == {"FINISHED"}
+            assert p.bio_truth == str(original)
+    finally:
+        DICOMator.unregister()
+
+
 def main() -> None:
     assert constants.ensure_pydicom_available(), constants.get_pydicom_error()
     _assert_failed_registration_rolls_back()
@@ -586,6 +665,7 @@ def main() -> None:
     _assert_marker_bound_drr_export()
     _assert_export_regressions()
     _assert_tumour_study()
+    _assert_research_workspace()
     print(f"DICOMator Blender smoke test passed in Blender {bpy.app.version_string}")
 
 
