@@ -20,12 +20,15 @@ MODALITY_CT = "CT"
 MODALITY_MRI_T1 = "MRI_T1"
 MODALITY_MRI_T2 = "MRI_T2"
 
-MRI_MODALITIES = {MODALITY_MRI_T1, MODALITY_MRI_T2}
+MRI_MODALITIES = {MODALITY_MRI_T1, MODALITY_MRI_T2, "FLAIR", "T1C", "DWI"}
 
 IMAGING_MODALITY_ITEMS = [
     (MODALITY_CT, "CT", "Assign CT Hounsfield Units"),
     (MODALITY_MRI_T1, "T1 MR", "Assign intensities for T1-weighted MRI"),
     (MODALITY_MRI_T2, "T2 MR", "Assign intensities for T2-weighted MRI"),
+    ("FLAIR", "FLAIR", "Synthetic fluid suppression"),
+    ("T1C", "T1+C", "Synthetic contrast-enhanced T1"),
+    ("DWI", "DWI", "Synthetic diffusion contrast"),
 ]
 
 # Tissue/material presets with representative intensities for each modality.
@@ -125,6 +128,12 @@ MATERIAL_INTENSITIES = {
     },
 }
 
+# Illustrative relative contrasts only. These values do not simulate pulse sequences.
+for _key, _values in MATERIAL_INTENSITIES.items():
+    _values["FLAIR"] = 5 if _key == "CSF_WATER" else _values[MODALITY_MRI_T2]
+    _values["T1C"] = _values[MODALITY_MRI_T1] + (60 if _key in {"BLOOD_ACUTE","KIDNEY_CORTEX","LIVER"} else 0)
+    _values["DWI"] = 10 if _key == "CSF_WATER" else round(_values[MODALITY_MRI_T2]*0.7)
+
 MATERIAL_ITEMS = [
     ("CUSTOM", "Custom", "Manually specify an intensity value"),
     ("AIR", "Air", "No signal"),
@@ -179,6 +188,13 @@ MR_SEQUENCE_PARAMETERS = {
         "SequenceVariant": "SK",
     },
 }
+
+
+MR_SEQUENCE_PARAMETERS.update({
+    "T1C": dict(MR_SEQUENCE_PARAMETERS[MODALITY_MRI_T1]),
+    "FLAIR": dict(RepetitionTime="9000", EchoTime="100", EchoTrainLength="16", SequenceVariant="SK"),
+    "DWI": dict(RepetitionTime="5000", EchoTime="80", EchoTrainLength="64", SequenceVariant="SK"),
+})
 
 
 def normalize_dicom_date(value: str | None) -> str:
@@ -415,8 +431,8 @@ UI_MODE_ADVANCED = "ADVANCED"
 
 UI_MODE_ITEMS = [
     (UI_MODE_BASIC, "Basic", "Only the settings needed for a simple synthetic image series"),
-    (UI_MODE_INTERMEDIATE, "Intermediate", "Adds synthetic artifacts and 4D (time series) export"),
-    (UI_MODE_ADVANCED, "Advanced", "Every setting, including DRR, RT Dose, and RT Structure export"),
+    (UI_MODE_INTERMEDIATE, "Advanced", "Adds synthetic artifacts and 4D (time series) export"),
+    (UI_MODE_ADVANCED, "Research", "Every setting, including DRR, RT Dose, and RT Structure export"),
 ]
 
 #: Interface labels keyed by mode identifier, for messages such as

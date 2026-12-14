@@ -102,6 +102,8 @@ def export_voxel_grid_to_dicom_iter(
     direct_hu: bool = False,
     patient_position: str = "HFS",
     dicom_modality: str = "CT",
+    pet_units: str = "CNTS",
+    pet_duration_s: float = 1.0,
     mr_weighting: Optional[str] = None,
     study_id: str = "1",
     accession_number: str = "1",
@@ -121,6 +123,8 @@ def export_voxel_grid_to_dicom_iter(
     Yields ``(slices_written, total_slices)`` after each slice and returns the
     result dict (``{'success': ...}`` or ``{'error': ...}``).
 
+    CT alone uses direct_hu. MR takes magnitude values and PT takes native
+    units (CNTS, BQML or body-weight SUV in GML) with series-wide scaling.
     ``mr_weighting`` selects the emitted MR acquisition parameters (TR/TE,
     echo train) so the metadata matches the T1/T2 intensity preset;
     ``study_datetime`` lets callers share one timestamp across co-exported
@@ -154,7 +158,26 @@ def export_voxel_grid_to_dicom_iter(
     time_str = current_datetime.strftime('%H%M%S.%f')
 
     num_slices = source_grid.shape[2]
-    if direct_hu:
+    slope = "1"
+    if modality == "PT":
+        if pet_units not in {"CNTS", "BQML", "GML"} or source_grid.min() < 0:
+            return {"error": "Expected nonnegative PET data in CNTS, BQML or GML"}
+        if not 0.001 <= pet_duration_s <= 86400:
+            return {"error": "Invalid PET acquisition duration"}
+        peak = float(source_grid.max())
+        fractional = source_grid.dtype.kind == "f" and np.any(source_grid != np.rint(source_grid))
+        if peak and (peak > 65535 or pet_units != "CNTS" or fractional):
+            slope = format_ds(peak / 65535)
+            if float(slope) <= 0:
+                return {"error": "PET scale is too small"}
+        encoded = np.rint(source_grid.astype(np.float64) / float(slope))
+        hu_grid = np.clip(encoded, 0, 65535).astype("<u2")
+        del encoded
+    elif modality == "MR":
+        if source_grid.max() > 65535:
+            return {"error": "MR magnitude exceeds the unsigned 16-bit range"}
+        hu_grid = source_grid  # Convert one MR slice at a time to bound peak memory.
+    elif direct_hu:
         # Clip before casting so values outside int16 cannot wrap around.
         clipped = np.clip(source_grid, MIN_HU_VALUE, MAX_HU_VALUE)
         if np.issubdtype(clipped.dtype, np.floating):
@@ -258,7 +281,11 @@ def export_voxel_grid_to_dicom_iter(
                 sequence = MR_SEQUENCE_PARAMETERS.get(
                     mr_weighting, MR_SEQUENCE_PARAMETERS[MODALITY_MRI_T1]
                 )
-                dataset.ScanningSequence = 'SE'
+                dataset.ScanningSequence = {"FLAIR": ["IR","SE"], "DWI": ["EP","SE"]}.get(mr_weighting,"SE")
+                if mr_weighting == "FLAIR":
+                    dataset.InversionTime = "2500"
+                if mr_weighting in {"FLAIR","DWI","T1C"}:
+                    dataset.ProtocolName = f"Synthetic {mr_weighting} contrast"
                 dataset.SequenceVariant = sequence['SequenceVariant']
                 dataset.ScanOptions = ''
                 dataset.MRAcquisitionType = '3D'
@@ -294,7 +321,9 @@ def export_voxel_grid_to_dicom_iter(
             dataset.SliceThickness = format_ds(vz_mm)
             dataset.SpacingBetweenSlices = format_ds(vz_mm)
 
-            pixel_array = slice_data.T.astype(np.int16, copy=False)
+            if modality == "MR":
+                slice_data = np.rint(np.maximum(slice_data.astype(float), 0))
+            pixel_array = slice_data.T.astype("<i2" if modality == "CT" else "<u2", copy=False)
             rows, cols = pixel_array.shape
             dataset.SamplesPerPixel = 1
             dataset.PhotometricInterpretation = 'MONOCHROME2'
@@ -304,7 +333,7 @@ def export_voxel_grid_to_dicom_iter(
             dataset.BitsAllocated = 16
             dataset.BitsStored = 16
             dataset.HighBit = 15
-            dataset.PixelRepresentation = 1
+            dataset.PixelRepresentation = int(modality == "CT")
             if modality == "CT":
                 # Rescale attributes belong to the CT Image module; the MR
                 # Image IOD does not include them.
@@ -314,7 +343,12 @@ def export_voxel_grid_to_dicom_iter(
             if modality == "PT":
                 dataset.ImageType = ["DERIVED", "PRIMARY"]
                 dataset.SeriesType = ["STATIC", "IMAGE"]
-                dataset.Units = "CNTS"
+                dataset.Units = pet_units
+                if pet_units == "GML":
+                    dataset.SUVType = "BW"
+                dataset.CollimatorType = "NONE"
+                dataset.PatientOrientationCodeSequence = []
+                dataset.PatientGantryRelationshipCodeSequence = []
                 dataset.CountsSource = "EMISSION"
                 dataset.NumberOfSlices = num_slices
                 dataset.ImageIndex = index + 1
@@ -322,11 +356,11 @@ def export_voxel_grid_to_dicom_iter(
                 dataset.CorrectedImage = ""
                 dataset.RadiopharmaceuticalInformationSequence = []
                 dataset.FrameReferenceTime = "0"
-                dataset.ActualFrameDuration = 1000
+                dataset.ActualFrameDuration = round(1000 * pet_duration_s)
                 dataset.RescaleIntercept = "0"
-                dataset.RescaleSlope = "1"
-                dataset.WindowCenter = 350
-                dataset.WindowWidth = 700
+                dataset.RescaleSlope = slope
+                dataset.WindowCenter = format_ds(peak / 2)
+                dataset.WindowWidth = format_ds(max(1.0, peak))
             elif modality == "MR":
                 dataset.WindowCenter = 128
                 dataset.WindowWidth = 256

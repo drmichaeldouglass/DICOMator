@@ -4,7 +4,7 @@
   <img src="docs/assets/dicomator-logo.png" alt="DICOMator voxel cube logo" width="256" />
 </p>
 
-Blender add-on that converts selected mesh objects into DICOM outputs for synthetic CT/MR image series, camera-based digitally reconstructed radiographs (DRRs), RT Dose grids, and RT Structure Sets. It voxelizes the active mesh selection directly into modality-appropriate intensities, supports single-phase or 4D acquisitions, and layers in synthetic artifacts tailored to the chosen modality for training or visualization workflows.
+Blender add-on that converts selected mesh objects into DICOM outputs for synthetic CT/MR and research PET image series, camera-based digitally reconstructed radiographs (DRRs), RT Dose grids, and RT Structure Sets. It voxelizes the active mesh selection directly into modality-appropriate intensities, supports single-phase or 4D acquisitions, and layers in synthetic artifacts tailored to the chosen modality for training or visualization workflows.
 
 > [!WARNING]
 > DICOMator produces synthetic research, education, and visualization data. It is not a medical device, is not validated for clinical diagnosis or treatment, and must not be imported into a clinical workflow as patient-acquired data. Every generated SOP instance is marked `SyntheticData = YES`.
@@ -28,24 +28,76 @@ Blender add-on that converts selected mesh objects into DICOM outputs for synthe
 
 ## Tumour Research
 
-This independent research panel generates a matched, synthetic CT/MR/PET study with hidden microscopic disease. It uses its own simplified tissue intensities, cutoffs and resolution. The standard export panel's materials, selection, 4D and artefact settings do not apply. Keep all exports in an isolated research environment. No clinical use or overall survival prediction.
+The Biology and Imaging tasks generate a matched, synthetic CT/MR/PET study with hidden microscopic disease. The study uses its own simplified tissue intensities, cutoffs and resolution. The standard export panel's materials, selection, 4D and artefact settings do not apply. Keep all exports in an isolated research environment. No clinical use or overall survival prediction.
 
 ### First phantom
 
 1. Set scene Unit Scale to 1.0. Use a closed tissue mesh (for example a 100 mm sphere) and a separate smaller closed seed inside it (for example an off-centre 12 mm sphere). Optionally add an internal vascular source mesh. The evaluated geometry includes modifiers.
-2. Under **DICOMator → Tumour Research** assign these objects explicitly. Choose an export folder and start with the defaults. **Simulate and export CT, MR, PET** runs synchronously. Use coarse voxels first. Grids are limited to 512 samples per axis, 2.5 million voxels and a bounded step budget.
-3. Each run creates a unique SYN folder. Give planners only the images folder. For a paired comparison plan first with CT and MR, then add PET on the same case. Keep the hidden truth and previews separate until plans are locked. Check orientation, scale, overlays and frame linkage before analysis. RayStation interoperability needs local verification.
-4. For unblinded review select the truth NPZ, field and axial position. **Load slice in Images** creates a grayscale Blender image. Select it in the Image Editor if none is open. Intensities are divided by the field maximum for display. Use the original arrays for measurements.
+2. Under **DICOMator → Biology** assign these objects explicitly. Choose an export folder and start with the defaults. Choose **Simulate and save biology**. In **Imaging → Study**, set the protocol and channels, then **Generate acquisition**. Review the saved arrays and click **Export saved acquisition**. You can repeat the acquisition without growing the tumour again. **Quick export CT + MR + PET** combines these steps. Esc cancels between processing steps. Background scripts run synchronously. Grids are limited to 512 samples per axis, 2.5 million voxels and a bounded step budget.
+3. Biology creates a unique SYN folder. Each new acquisition creates a separate ACQ folder with a copy of the same underlying fields, its channel masks and a frozen preview. The original stays intact. Only acquired channels contribute to the occult masks. An absent modality counts as hidden. The summary uses density-weighted hypoxia below 10 mmHg and viable equivalent volume equal to summed density times voxel volume. The array size excludes Blender and temporary working memory. Give planners only the images folder. For a paired comparison plan first with CT and MR, then add PET on the same case. Keep the hidden truth and previews separate until plans are locked. Check orientation, scale, overlays and frame linkage before analysis. RayStation interoperability needs local verification.
+4. For unblinded review use **Analysis → Open linked viewer**. For a single slice in Research mode select the truth NPZ, field and axial position. **Load slice in Images** creates a grayscale Blender image. Select it in the Image Editor if none is open. Intensities are divided by the field maximum for display. Use the original arrays for measurements.
 5. Export each plan's total physical RTDOSE in Gy. Select the file, enter the actual equal fraction count and press **Score synthetic plan**. Each run writes a separate JSON beside truth.npz. Compare residual_relative_to_total for the same case across plans. The microscopic and occult groups can overlap. Empty groups are null.
 
-### Model and limitations
+### Biology and ground truth
 
-- Arrays use x,y,z in DICOMator's world axes. origin_mm is the first voxel centre and spacing_mm is isotropic. The NPZ stores the input seed mask, initial density, tissue, final fields, frame UID, numerical parameters and masks. Use numpy.load with allow_pickle=False.
-- Seed density starts at 0.6 of carrying capacity. A six-connected, exponentially declining halo follows paths inside tissue, with grid-direction bias. Extents below one voxel give no halo. Density evolves by conservative diffusion and oxygen-modulated logistic growth. Days = 0 preserves the initial condition. Microscopic means positive density below a user cutoff, not individually resolved cells.
-- Vascular capacity V increases at rate k × density × (1 − relative oxygen) × (1 − V). The optional vascular mesh sets V to one. Oxygen uses V / (V + demand × density), zero for zero supply, then one bounded neighbour mixing step and supply pressure scaling. This is a phenomenological angiogenesis proxy without explicit capillaries, flow or necrosis.
-- For pressure p, OMF = (p + K/OERmax)/(p + K). Effective α and β are the oxic inputs multiplied by OMF and OMF² respectively. These are illustrative tumour response fields. Outside tissue all fields are zero. The simple models are inspired by [glioma growth modelling](https://pmc.ncbi.nlm.nih.gov/articles/PMC3398690/) and [oxygen-dependent LQ modelling](https://pmc.ncbi.nlm.nih.gov/articles/PMC7425994/). Parameters are uncalibrated.
-- Each cutoff gates the local tumour contribution. CT and MR use a uniform tissue baseline plus linear contrast, subject to integer rounding. PET uses a count background, linear uptake, Gaussian resolution loss and seeded Poisson noise. PT exports use CNTS, without SUV or tracer kinetics. A below-cutoff location can still receive PET spill-in. The masks describe signal inputs, not observer performance.
-- Scoring uses trilinear interpolation for identity-oriented axial grids in the same frame, including nonuniform or reversed slice spacing. It rejects incomplete disease coverage. Check the chosen fraction count and dose manually. Only use equal identical fractions. For total D and n fractions the model averages exp(−αD − βD²/n) weighted by initial pre-irradiation density. No repopulation, treatment-time reoxygenation, variable fraction delivery or patient outcome model is included. Smaller simulated residual burden does not establish an overall survival advantage.
+The tissue, tumour seed, optional vascular source and optional PET background organ must be distinct closed meshes. The exporter checks evaluated edges and voxel containment. Check the masks before analysis because manifold edges alone cannot rule out self-intersections or sub-voxel features. All data are synthetic. Model parameters and tracer weights are illustrative and have no patient calibration.
+
+- The hidden truth uses x,y,z in DICOMator world axes. The first voxel centre is `origin_mm`. Use `numpy.load(path, allow_pickle=False)`. The archive records labelled masks, the initial field, growth and PET settings, numerical parameters, frame UID and model version. New settings change prior numerical results. Keep the version and reuse the same truth file for paired comparisons.
+- Viable density starts at 0.6 in the seed. Outside it, the initial halo uses an upwind Eikonal distance through tissue from seed faces. Halo density is the face amplitude multiplied by exp(−3 × distance / extent). An extent below half a voxel adds no halo. Check spacing convergence for each geometry. Diffusion conserves mass across internal faces and the logistic reaction uses local oxygen. Days = 0 preserves the initial density.
+- Vascular recruitment needs both hypoxic demand and vascular support in the voxel or a face neighbour. The vascular source mask maintains capacity one in viable tissue. Optional regression reduces unmaintained vessels, and compression reduces flow by a factor of 1 / (1 + compression × density). The oxygen solver uses a screened diffusion equation with no-flux boundaries and equilibrium flow / (flow + demand × density), zero when both vanish. Transport length is in mm. Sustained hypoxia can irreversibly remove viable tumour voxels and exclude them from subsequent invasion. Set necrosis days to zero to disable this effect.
+- For pressure p, OMF = (p + K/OERmax)/(p + K). Effective α and β equal the oxic inputs multiplied by OMF and OMF². The response fields are zero outside tissue. The relative clonogen field is (1 + bias × h)/(1 + bias), where h = 3/(3 + p). It stays fixed during scoring. These simplified models draw inspiration from [glioma growth modelling](https://pmc.ncbi.nlm.nih.gov/articles/PMC3398690/) and [oxygen-dependent LQ modelling](https://pmc.ncbi.nlm.nih.gov/articles/PMC7425994/).
+- Microscopic means viable density below the chosen cutoff. PET-exclusive means at or above the PET cutoff and below both CT and MR cutoffs. These overlap other groups. The masks describe signal eligibility before tracer weighting, rounding, blur and noise. For instance, a voxel with no perfusion may be eligible yet produce no hypoxia tracer signal. Observer detection needs an independent blinded test.
+
+### PET acquisition
+
+Use density contrast to isolate the imaging effects. For tracer experiments use the presets below. All use background activity × (organ multiplier + 9 × eligible density × contrast). The multiplier is zero outside tissue, one in ordinary tissue and adjustable inside the optional organ. Here f is the perfusion proxy and u = f/(f + 0.1).
+
+| Preset | Illustrative contrast |
+|---|---|
+| Density | 1 |
+| FDG | u × (1 + h) |
+| FET | √u |
+| FMISO | u × h |
+| FAZA | u × h² |
+| Custom | Base + hypoxia weight × h + perfusion weight × f |
+
+The optional attenuation proxy uses a single opposed path along y. Scatter adds a broad 20 mm Gaussian component. Neither models a full PET scanner. Gaussian resolution loss occurs before volume averaging. Choose biology voxels at most half the requested FWHM and verify convergence. Very narrow kernels integrate spill across finite voxels. A PET voxel multiple of 2 converts a 2 mm simulation to 4 mm PET. Grids share the low corner and frame UID. Partial final blocks use zero padding on the high side, so voxel centres and slice counts can differ. Resample using patient geometry.
+
+The seeded Poisson mean equals activity in Bq/mL × voxel volume in mL × acquisition seconds × effective sensitivity. Optional post-filtering correlates noise and changes resolution. For CNTS the exporter encodes the resulting counts. BQML divides by exposure and GML additionally multiplies by phantom mass in grams divided by activity at scan time in Bq. These are synthetic scales. No injected-dose history, physical decay, scanner calibration or tracer kinetics are inferred. Apply the DICOM rescale slope before comparing voxel values. Verify that the receiving system supports the chosen units without applying SUV conversion twice.
+
+### Comparing plans
+
+Selecting another truth archive clears treatment inputs. Selecting another dose clears the fraction count. Use identity-oriented axial PHYSICAL PLAN RTDOSE in Gy in the same frame. The scorer interpolates in patient millimetres, supports nonuniform or reversed slice spacing and rejects incomplete disease coverage. The fraction count is supplied by the researcher.
+
+The static score averages exp(−αD − βD²/n) with pre-treatment density weights for n identical fractions. `residual_relative_to_total` uses the whole initial burden as denominator. Older truth archives support static scoring. For new studies, **Simulate treatment course** optionally splits the plan equally, applies each exposure and evolves invasion, repopulation, vessel state and oxygen between fractions. Zero-day spacing freezes biology between exposures. Complete repair between exposures is assumed. The course requires coverage of any new disease at each exposure. The output includes a JSON history and separate end-of-treatment and follow-up density arrays on the truth grid.
+
+The optional Poisson TCP is exp(−expected survivors), using the supplied peak clonogens/mm³, voxel volume, fixed relative clonogenicity and final viable density. Zero disables TCP. Follow-up records the first whole day that burden returns to baseline, or null if unobserved. This is a model threshold crossing. No clinical recurrence or overall survival inference is supported.
+
+For variable exposures use `tumour_response.course(truth, [(day, plan_dataset, multiplier), ...])` with ascending integer days and a positive multiplier per exposure. For batch comparisons, create a JSON manifest like the following. Paths resolve relative to the manifest. Use a separate truth archive and matching exported plans per phantom.
+
+```json
+{
+  "seed": 42, "samples": 10, "relative_sd": 0.1, "followup": 7,
+  "cases": [{
+    "id": "phantom01", "truth": "SYN-example/truth.npz",
+    "plans": {
+      "CT_MR": {"dose": "baseline.dcm", "fractions": 5, "interval": 1},
+      "CT_MR_PET": {"dose": "comparison.dcm", "fractions": 5, "interval": 1}
+    }
+  }]
+}
+```
+
+Run from Blender's Python console with DICOMator enabled.
+
+```python
+import bpy, importlib
+package = next(a.module for a in bpy.context.preferences.addons if a.module.split(".")[-1].lower() == "dicomator")
+response = importlib.import_module(package + ".tumour_response")
+response.compare_exports("/research/cases.json", "/research/new-report.json")
+```
+
+This synchronous batch function uses the same nonnegative, normally sampled growth and LQ exponent multipliers for each plan in a case. The first plan is the reference. The output gives raw burden ratios, percentiles and paired differences relative to that reference. They describe the specified uncertainty scenarios. Validate local import, spatial registration, activity scaling and dose round-trips in a separate research database before running a cohort. Independent biological data and held-out outcomes would be required for predictive validation.
 
 ## Examples
 
@@ -140,8 +192,8 @@ This takes about a minute and uses only the default **Basic** mode.
 
 1. **Make something to scan.** Delete the default cube, then **Add → Mesh → UV Sphere** and set its **Radius** to `0.1` m in the *Add UV Sphere* box at the bottom left of the viewport. This is a 20 cm ball.
 2. **Open the panel.** With the sphere selected, press **N** and choose the **DICOMator** tab.
-3. **Give it a tissue.** In **Objects**, leave **Material Presets** on **CT** and set the sphere's **Material** to **Soft Tissue**. The **HU** field changes to `40`.
-4. **Choose where to write.** In **Export**, the **Export Directory** defaults to `//DICOM_Export`: a `DICOM_Export` folder beside your saved `.blend` file, or in your home folder if the file has not been saved yet. The resolved path is printed underneath. The folder must be new or empty.
+3. **Give it a tissue.** In **Patient → Objects**, leave **Material Presets** on **CT** and set the sphere's **Material** to **Soft Tissue**. The **HU** field changes to `40`.
+4. **Choose where to write.** In **Imaging → Meshes → Export**, the **Export Directory** defaults to `//DICOM_Export`: a `DICOM_Export` folder beside your saved `.blend` file, or in your home folder if the file has not been saved yet. The resolved path is printed underneath. The folder must be new or empty.
 5. **Export.** Click **Export DICOM** at the top of the panel. A progress bar runs in the status bar and **ESC** cancels.
 
 The result is 102 files, `CT_Slice_0001.dcm` to `CT_Slice_0102.dcm`, forming a 102 x 102 x 102 volume of 2 mm voxels: a +40 HU sphere in -1000 HU air. Open the folder in any DICOM viewer (see [Checking the export](#checking-the-export)).
@@ -150,39 +202,47 @@ From here, add more meshes with different materials (a smaller **Cortical Bone**
 
 ## The DICOMator sidebar
 
-Everything lives in the 3D Viewport sidebar (**N**) under the **DICOMator** tab. The layout below is Advanced mode with DRR enabled; Basic mode shows a subset.
+The **DICOMator 5** button in the 3D View sidebar creates a dedicated workspace by duplicating the current layout. Press **N → DICOMator** to bring back the sidebar. Save the Blender file to keep this workspace, scene settings, recent paths and named presets. The simulation data and dose files remain external.
 
-```text
-┌ DICOMator ───────────────────────────────────────┐
-│ [ Basic | Intermediate | Advanced ]              │  interface mode
-│ ⚠ Synthetic research data only - not clinical    │
-│ Image 3 | Dose 1 | Struct 2                      │  selected meshes by role
-│ ☑ Image   ☑ DRR   ☑ Dose   ☑ Structures          │  outputs (Advanced)
-│ [            Export DICOM            ]           │  or the reason it is blocked
-├ ▼ Objects ───────────────────────────────────────┤
-│ Material Presets   [ CT ▾ ]                      │  CT, T1 MR or T2 MR
-│ Body                                             │  one block per selected mesh
-│   DICOM Type       [ Image ▾ ]                   │  Image / RT Dose / RT Structure
-│   Material [ Soft Tissue ▾ ]   HU [ 40 ]         │
-│   Overlap Priority [ 0 ]                         │
-├ ▼ Export ────────────────────────────────────────┤
-│ Lateral (mm) [ 2.00 ]   Axial (mm) [ 2.00 ]      │  voxel size
-│ DRR Resolution Scale, Water Attenuation (1/m)    │  when DRR is enabled
-│ ☑ Apply Modifiers   ☐ Allow Oversized Grids      │
-│ Export Directory   [ //DICOM_Export ]            │
-│ ☐ Export 4D/Time Series                          │
-│ Dose Type, Summation Type, Dose Overlap          │  when a dose mesh is selected
-│   ▶ Artifacts                                    │  noise, streaks, rings, motion...
-├ ▶ Series ────────────────────────────────────────┤  patient and study metadata
-├ ▶ Estimate ──────────────────────────────────────┤  grid size and memory
-└──────────────────────────────────────────────────┘
-```
+| Task | Start here |
+|---|---|
+| Patient | Assign materials and roles to selected meshes. Set identifiers for standard mesh exports. Synthetic biology cases always get generated research identifiers. |
+| Imaging | Choose **Meshes** for standard export or **Study** to image a saved biological case. Select a protocol and click **Apply** before editing individual values. |
+| Biology | Assign meshes and run **Check geometry**. Expand definition, invasion, microenvironment or radiosensitivity to edit the model. |
+| Treatment | Select a matching physical plan dose and enter the fraction count. Score a static plan or enable a treatment course. |
+| Analysis | Inspect linked views, compare two score files and review post-treatment density fields. |
+
+Use the search field to find acquisition and model settings by name. Clear it to return to the task. The curved arrow alongside a changed setting restores the factory default. **Saved configurations** stores acquisition presets or full numerical configurations under unique names in the current scene. Presets exclude patient details, files, object assignments and the fraction count. Recheck those before exporting. The **Recent studies** list keeps up to ten paths. Use the refresh icon beside a selected truth file to load its summary.
+
+### Protocols and simulation presets
+
+Mesh protocols set imaging modality, resolution, noise and output roles. Planning, diagnostic, low-dose and cone-beam CT are example settings. The last two increase noise and the cone-beam preset adds rings. Study acquisitions keep the biological spacing for CT/MR. Select a protocol, then enable any additional channels needed for that experiment. PET presets switch to Study and select PET alone. The PET voxel multiple controls reconstruction pitch.
+
+T1, T2, FLAIR, T1+C and DWI are illustrative signal mappings. The material model suppresses fluid for FLAIR, increases selected vascular organ signals for T1+C and reduces fluid signal for DWI. Study MR uses density-based contrast and adds a perfusion term for T1+C. These approximations do not model contrast kinetics, measured diffusion or pulse sequence physics. AP and lateral DRRs create a new orthographic camera fitted to the selected anatomy. Beam’s eye uses your active scene camera. Check the camera before exporting.
+
+The five tumour presets are software demonstrations defined in `studio.MODELS`. Their numerical values were chosen to exercise the model. They have no clinical parameter source or disease-specific validation. Applying one changes only invasion, growth, extent, halo fraction, baseline vascularity and compression. **Custom** preserves current values.
+
+| Demonstration | Assumption illustrated |
+|---|---|
+| Glioblastoma | Diffuse invasion |
+| Brain metastasis | Compact focal growth |
+| Prostate | Slower proliferation |
+| Head and neck | Reduced vascular supply |
+| NSCLC | Compression at high density |
+
+### Linked viewer
+
+**Analysis → Open linked viewer** draws three orthogonal sections and a ray-marched 3D view of tissue and tumour in the active viewport. Click or drag a slice to move the shared crosshair, scroll to move along its normal and drag horizontally in 3D to rotate. The sidebar shows LPS coordinates in mm and sampled fields. Esc closes the viewer. Changing the case, dose or response selection closes it so you can reopen the new data. These views expose hidden disease. Keep them out of a blinded planning session.
+
+Choose CT, MR or tissue as the base and adjust window and level. Use the overlay list and opacity for dose, tumour density, oxygen, radiosensitivity, MR or PET. **Fuse PET** adds PET over another layer. Set a common overlay maximum to compare cases. Zero uses each field’s peak. PET readouts use the containing reconstructed voxel. Values in a staged preview precede DICOM quantisation. Dose is trilinearly sampled. Areas beyond dose coverage have no dose colour. Isodoses use 50%, 80%, 95% and 100% of the chosen reference, defaulting to the grid peak sampled in the case. Scoring still rejects missing disease coverage.
+
+Each score is saved separately. The first two populate A and B. Select any two saved reports for **Compare plans**. Differences are B minus A, and residuals are relative to total starting burden. The comparison checks frame and subgroup consistency. Use the same acquisition to score both plans. Select A or B for dynamic response maps and use its matching dose, or leave the dose field empty. Return to **None** for dose-only review.
 
 ### Interface modes
 
-The **Mode** selector decides how much of the add-on is shown *and applied*. A setting hidden by the current mode keeps its value but does nothing; anything switched on and currently inactive is listed under the selector and repeated as a warning when the export starts.
+The **Mode** selector gates the standard mesh exporter. New mode labels retain the previous enum identifiers so older Blender files keep their settings. In Biology, the advanced disclosures change visibility only. Their values remain part of the simulation. For the standard mesh exporter, inactive options appear under the selector and in the export warning.
 
-| | Basic | Intermediate | Advanced |
+| | Basic | Advanced | Research |
 | --- | :---: | :---: | :---: |
 | CT / MR image series, material presets, voxel size, patient metadata | ✔ | ✔ | ✔ |
 | Artifacts sub-panel | | ✔ | ✔ |
@@ -193,12 +253,12 @@ The **Mode** selector decides how much of the add-on is shown *and applied*. A s
 | DRR and RT Dose settings | | | ✔ |
 | Allow Oversized Grids | | | ✔ |
 
-Basic and Intermediate always write exactly one image series. In Basic mode overlapping image meshes are resolved by name (stored priorities are ignored and flagged in the Objects panel).
+Basic and Advanced always write exactly one image series. In Basic mode overlapping image meshes are resolved by name (stored priorities are ignored and flagged in the Objects panel).
 
 ### Main panel
 
 - **Selection summary** – how many selected meshes are Image, Dose and Structure meshes.
-- **Output checkboxes** (Advanced) – **Image** writes CT or MR slices from Image meshes, **DRR** a camera projection of the same meshes, **Dose** an RT Dose grid from RT Dose meshes, and **Structures** an RT Structure Set from RT Structure meshes.
+- **Output checkboxes** (Research) – **Image** writes CT or MR slices from Image meshes, **DRR** a camera projection of the same meshes, **Dose** an RT Dose grid from RT Dose meshes, and **Structures** an RT Structure Set from RT Structure meshes.
 - **Export DICOM** – when the export cannot run, the button is replaced by the reason:
 
 | Message | Meaning |
@@ -216,8 +276,8 @@ The button is greyed out in Edit Mode and while another export is running. A gri
 
 - **Material Presets** – CT, T1 MR or T2 MR. This one selector sets the preset intensities *and* whether the series is written as CT or MR. Changing it re-applies the preset of every mesh in the scene.
 - For each selected mesh:
-  - **DICOM Type** (Advanced) – *Image*, *RT Dose* or *RT Structure*. A mesh feeds exactly one output; duplicate it to use the same shape twice (for example a tumour that is both imaged and contoured).
-  - *Image* meshes: **Material** picks one of eighteen tissue presets (see the [table](#features)); **Custom** lets you enter **HU** for CT or **Signal** for MR. **Overlap Priority** (Intermediate and Advanced) decides which mesh wins where meshes overlap: the highest value wins, and names break ties. A typical nested phantom gives the body `0`, organs `1` and inserts inside organs `2`.
+  - **DICOM Type** (Research) – *Image*, *RT Dose* or *RT Structure*. A mesh feeds exactly one output; duplicate it to use the same shape twice (for example a tumour that is both imaged and contoured).
+  - *Image* meshes: **Material** picks one of eighteen tissue presets (see the [table](#features)); **Custom** lets you enter **HU** for CT or **Signal** for MR. **Overlap Priority** (Advanced and Research) decides which mesh wins where meshes overlap: the highest value wins, and names break ties. A typical nested phantom gives the body `0`, organs `1` and inserts inside organs `2`.
   - *RT Dose* meshes: **Dose (Gy)** assigned to every voxel inside the mesh, plus an overlap priority used when **Dose Overlap** is *Overwrite*.
   - *RT Structure* meshes: **ROI Type** (GTV, CTV, PTV, OAR, External, ...). The ROI name is the object name and the ROI colour is the object's first material colour.
 
@@ -225,12 +285,12 @@ The button is greyed out in Edit Mode and while another export is running. A gri
 
 - **Lateral (mm)** / **Axial (mm)** – in-plane pixel size and slice spacing, 0.1 to 10 mm.
 - **Apply Modifiers** – voxelize the mesh as displayed (modifiers, shape keys, armatures). Switch it off to use the base mesh.
-- **Allow Oversized Grids** (Advanced) – bypass the [size guardrails](#performance-and-limits) at your own risk.
+- **Allow Oversized Grids** (Research) – bypass the [size guardrails](#performance-and-limits) at your own risk.
 - **Export Directory** – a new or empty folder. `//` means "beside the `.blend` file"; for an unsaved file it means your home folder. The resolved absolute path is shown.
-- **Export 4D/Time Series** (Intermediate and Advanced) – export one series per animation frame, over the timeline range or a custom **Start** / **End** / **Frame Step**.
+- **Export 4D/Time Series** (Advanced and Research) – export one series per animation frame, over the timeline range or a custom **Start** / **End** / **Frame Step**.
 - **DRR Resolution Scale** and **Water Attenuation (1/m)** – shown when DRR is enabled, with the camera and detector size that will be used.
-- **Dose Type**, **Summation Type**, **Dose Overlap** – shown in Advanced mode when a dose mesh is selected.
-- **Artifacts** (Intermediate and Advanced, collapsed by default) – an **Artifact Seed** for reproducibility and one box per artifact. The list follows the modality: CT offers Gaussian noise, partial volume, metal streaks, rings, quantum noise and motion; MR offers Rician noise, bias field, geometric distortion, Gibbs ringing and motion. Artifacts affect the image series only.
+- **Dose Type**, **Summation Type**, **Dose Overlap** – shown in Research mode when a dose mesh is selected.
+- **Artifacts** (Advanced and Research, collapsed by default) – an **Artifact Seed** for reproducibility and one box per artifact. The list follows the modality: CT offers Gaussian noise, partial volume, metal streaks, rings, quantum noise and motion; MR offers Rician noise, bias field, geometric distortion, Gibbs ringing and motion. Artifacts affect the image series only.
 
 ### Series
 
@@ -246,7 +306,7 @@ Each recipe starts from meshes that are already modelled at real size and select
 
 ### CT with artifacts
 
-1. Set **Mode** to **Intermediate**.
+1. Set **Mode** to **Advanced**.
 2. In **Objects**, assign a material to each mesh and, where meshes overlap, give the inner ones a higher **Overlap Priority**.
 3. Open **Export → Artifacts** and tick the artifacts you want. Good starting points are the defaults: Gaussian 20 HU, partial volume kernel 3, quantum noise scale 150.
 4. For **Metal Streaks** the scene needs a mesh above the **Metal Threshold** (2000 HU by default): assign **Titanium (implant)** or **Aluminium** to it.
@@ -257,7 +317,7 @@ Each recipe starts from meshes that are already modelled at real size and select
 
 1. In **Objects**, set **Material Presets** to **T1 MR** or **T2 MR**. Every preset mesh switches to its MR intensity and the export becomes an MR series (background 0 instead of -1000).
 2. Meshes on **Custom** keep their typed value, so re-enter those as MR intensities (0 to about 250). A negative value left over from CT is exported as 0 (signal void), with a warning naming the mesh.
-3. Optionally, in Intermediate mode, enable the MR artifacts (Rician noise, bias field, geometric distortion, Gibbs ringing, motion).
+3. Optionally, in Advanced mode, enable the MR artifacts (Rician noise, bias field, geometric distortion, Gibbs ringing, motion).
 4. Export.
 
 ![Axial CT, T1-weighted MR and T2-weighted MR exports of the same phantom](docs/assets/material-presets.png)
@@ -267,7 +327,7 @@ The small central fluid insert illustrates the preset change. It appears dark on
 ### 4D (time-resolved) series
 
 1. Animate the meshes: keyframed transforms, shape keys, armatures or any modifier animation (a breathing lung, a moving tumour). Keep **Apply Modifiers** ticked for anything other than plain object transforms.
-2. Set **Mode** to **Intermediate** and tick **Export → Export 4D/Time Series**.
+2. Set **Mode** to **Advanced** and tick **Export → Export 4D/Time Series**.
 3. Either use the timeline range or untick **Use Timeline Range** and enter **Start**, **End** and **Frame Step**. Ten phases from a 100-frame breathing cycle is Start `1`, End `100`, Step `10`.
 4. Export. The timeline visibly steps through the frames. Each phase is written as its own series (`Phase_001_CT_Slice_0001.dcm`, ...) on one fixed grid that covers the motion at every frame, labelled *Phase 1 (0.0%)*, *Phase 2 (10.0%)*, and so on.
 
@@ -278,7 +338,7 @@ The small central fluid insert illustrates the preset change. It appears dark on
 1. Add a camera (**Add → Camera**) and aim it at the phantom; **View → Cameras → Active Camera** (`Numpad 0`) shows what the detector sees. Make sure it is the scene camera (**Scene Properties → Camera**).
 2. In **Camera Properties → Lens**, set **Type** to **Orthographic** for a parallel-beam projection with full patient-space geometry tags. A perspective camera gives a diverging-beam image but its pixel spacing and position tags are omitted.
 3. Set the detector size with **Output Properties → Resolution** (for example 512 x 512 at 100%).
-4. Set **Mode** to **Advanced** and tick **DRR** (untick **Image** if you only want the radiograph).
+4. Set **Mode** to **Research** and tick **DRR** (untick **Image** if you only want the radiograph).
 5. In **Export**, leave **Water Attenuation** at `20` m⁻¹ (about 60 keV) or change it to model another beam quality, and use **DRR Resolution Scale** for a quick low-resolution test.
 6. Export. The DRR is written as `DRR_Image_0001.dcm`.
 
@@ -290,7 +350,7 @@ The DRR is a projection of the voxel grid, so its sharpness follows the voxel si
 
 ### RT Dose and RT Structure Set
 
-1. Set **Mode** to **Advanced**.
+1. Set **Mode** to **Research**.
 2. Model the anatomy as *Image* meshes as usual.
 3. For each structure, add (or duplicate) a mesh, set its **DICOM Type** to **RT Structure**, choose the **ROI Type**, name the object as the ROI should be named, and give it a material whose colour you want for the contour.
 4. For dose, add one or more meshes with **DICOM Type** **RT Dose** and a **Dose (Gy)** value. Nested meshes make a stepped dose distribution: with **Dose Overlap** on *Sum* a 30 Gy mesh containing a 20 Gy mesh gives 50 Gy in the centre; with *Overwrite* and a higher priority on the inner mesh, the centre receives the inner mesh's own value.
@@ -327,11 +387,11 @@ The data can be imported into a treatment planning system for research, teaching
 
 ## Features
 
-- **Basic / Intermediate / Advanced interface modes**
+- **Basic / Advanced / Research interface modes**
   - A **Mode** selector at the top of the DICOMator panel controls how much of the interface is shown, so a simple synthetic CT dataset does not require walking past the research features
   - **Basic** – image series only: material presets and per-object intensities, voxel resolution, patient/series metadata, and the export folder
-  - **Intermediate** – adds the **Artifacts** sub-panel, 4D/time-series export, and per-object overlap priority
-  - **Advanced** – adds every remaining setting: output selection (Image/DRR/Dose/Structures), per-object DICOM type and ROI type, DRR and RT Dose settings, and the oversized-grid override
+  - **Advanced** – adds the **Artifacts** sub-panel, 4D/time-series export, and per-object overlap priority
+  - **Research** – adds every remaining setting: output selection (Image/DRR/Dose/Structures), per-object DICOM type and ROI type, DRR and RT Dose settings, and the oversized-grid override
   - Settings a mode hides keep their stored values but are **not applied** to the export; anything switched on and currently inactive is listed in the panel and reported when the export starts. Basic mode ignores stored overlap priorities and resolves overlapping image meshes by name; non-zero inactive priorities are identified in the Objects panel.
 - **Per-object DICOM type and intensities**
   - Each selected mesh is tagged as **Image**, **RT Dose**, or **RT Structure** via the Objects panel
@@ -361,7 +421,7 @@ The data can be imported into a treatment planning system for research, teaching
   - A voxel is filled when its centre lies inside the mesh or on its surface, so a flat face that lands exactly on a plane of voxel centres fills that whole slice
   - Only the columns covering each mesh's XY footprint are ray-cast, so small meshes inside a large grid stay cheap
 - **Synthetic artifact suite** (image series only)
-  - The **Artifacts** sub-panel sits under **Export** and is shown in Intermediate or Advanced mode while **Image** output is enabled; artifacts never reach the DRR, RT Dose, or RT Structure outputs
+  - The **Artifacts** sub-panel sits under **Export** and is shown in Advanced or Research mode while **Image** output is enabled; artifacts never reach the DRR, RT Dose, or RT Structure outputs
   - CT applies, in order: projection-domain metal streaks (Radon forward/back-projection with photon starvation and beam hardening), detector-channel rings, partial volume (scanner point-spread, applied after the streaks so blurring cannot hide a small implant from the metal detection), motion blur, Gaussian noise, and quantum (Poisson) noise
   - Settings for the other modality (for example an MR bias field while exporting CT) stay stored but are not applied and do not count towards the memory estimate
   - MRI applies, in order: motion blur, geometric distortion (gradient non-linearity and B0 off-resonance, with signal-conserving intensity pile-up), Gibbs/truncation ringing, coil-shaped bias-field shading, and Rician noise, after which the magnitude volume is clamped to non-negative values
@@ -445,7 +505,7 @@ Every enabled output is written as its own DICOM series inside a single study:
 
 - **Image series output**
   - Modality: CT (`CTImageStorage`) or MR (`MRImageStorage`) depending on the selected imaging modality
-  - Data type: int16 signed (direct HU/intensity values)
+  - CT uses signed int16 HU and MR uses unsigned 16-bit magnitude
   - Background voxels are -1000 HU (air) for CT and 0 (signal void) for MR
   - `ImageType` identifies the images as derived (`DERIVED\PRIMARY\AXIAL` for CT, `DERIVED\PRIMARY\OTHER` for MR); `SyntheticData = YES` and `SpecificCharacterSet = ISO_IR 192` are written to every slice
   - CT slices carry the rescale attributes (`RescaleIntercept = 0`, `RescaleSlope = 1`, `RescaleType = HU`) and a representative `KVP` of 120; the MR IOD omits them
@@ -524,7 +584,7 @@ Every enabled output is written as its own DICOM series inside a single study:
 - **“pydicom library not available”**
   - Reinstall the DICOMator extension package. Its pydicom dependency is bundled and should be installed automatically by Blender.
 - **“Voxel grid too large”**
-  - Increase voxel spacing (mm), reduce padding/selection size, or limit the frame range. To proceed anyway, switch to **Advanced** mode and enable **Allow Oversized Grids** in the Export panel.
+  - Increase voxel spacing (mm), reduce padding/selection size, or limit the frame range. To proceed anyway, switch to **Research** mode and enable **Allow Oversized Grids** in the Export panel.
 - **“Set an active scene camera for DRR export”**
   - Assign a camera to the scene (`Scene Properties → Camera`) or make a camera active in the 3D View before DRR export.
 - **“Choose a new or empty export folder”**
@@ -534,9 +594,9 @@ Every enabled output is written as its own DICOM series inside a single study:
 - **Export button is missing or greyed out**
   - An export is already running, the active object is not a mesh, or Blender is not in Object Mode.
 - **A setting I enabled is not being applied**
-  - The interface **Mode** at the top of the DICOMator panel hides, and deactivates, part of the add-on. Basic writes a plain image series, Intermediate adds artifacts and 4D export, and Advanced applies everything. Whatever the current mode is holding inactive is listed under the mode selector and repeated as a warning when the export starts.
+  - The interface **Mode** at the top of the DICOMator panel hides, and deactivates, part of the add-on. Basic writes a plain image series, Advanced adds artifacts and 4D export, and Research applies everything. Whatever the current mode is holding inactive is listed under the mode selector and repeated as a warning when the export starts.
 - **Artifacts look too strong/weak**
-  - Adjust intensity/severity controls or disable individual artifact toggles to isolate effects. Artifacts are only applied in Intermediate and Advanced modes.
+  - Adjust intensity/severity controls or disable individual artifact toggles to isolate effects. Artifacts are only applied in Advanced and Research modes.
 - **RT Structure contours missing or incomplete**
   - Ensure structure meshes are closed (manifold) and intersect the image grid Z-planes. Increase axial resolution (decrease voxel spacing) to capture thin structures.
 - **RT Dose grid is all zeros**
@@ -548,11 +608,14 @@ Every enabled output is written as its own DICOM series inside a single study:
 | --- | --- |
 | `__init__.py` | Blender registration entry point, per-object properties, and exported API |
 | `properties.py` | Scene-level `PropertyGroup` backing the add-on UI |
-| `panels.py` | 3D Viewport sidebar panels (DICOMator, Objects, Export, Artifacts, Series, Estimate) and Basic/Intermediate/Advanced mode gating |
+| `studio.py`, `viewer.py` | Presets, linked slices, volume rendering and plan comparison |
+| `panels.py` | 3D Viewport sidebar panels (DICOMator, Objects, Export, Artifacts, Series, Estimate) and Basic/Advanced/Research mode gating |
 | `operators.py` | Modal export operator and the staged export pipeline |
 | `voxelization.py` | BVH ray-cast voxelization and selection bounds helpers |
 | `artifacts.py` | Synthetic CT/MR artifact generators |
-| `dicom_export.py` | CT/MR slice and DRR secondary-capture writers |
+| `dicom_export.py` | CT/MR/PT slice and DRR secondary-capture writers |
+| `tumour_growth.py`, `radiosensitivity.py`, `tumour_imaging.py` | Synthetic biology and observations |
+| `tumour_tools.py`, `tumour_score.py`, `tumour_response.py` | Research operators, dose sampling and paired course comparisons |
 | `drr.py` | Camera-based DRR ray casting and detector geometry |
 | `rtdose_export.py` | RT Dose (and companion RT Plan) writer |
 | `rtstruct_export.py` | Mesh-to-contour slicing and RT Structure Set writer |

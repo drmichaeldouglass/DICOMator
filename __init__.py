@@ -27,8 +27,11 @@ for _module_name in (
     "radiosensitivity",
     "tumour_imaging",
     "tumour_score",
-    "tumour_tools",
+    "tumour_response",
     "operators",
+    "tumour_tools",
+    "studio",
+    "viewer",
     "panels",
 ):
     _qualified_name = f"{__name__}.{_module_name}"
@@ -50,7 +53,9 @@ from .artifacts import (
 from .constants import DICOM_OBJECT_TYPE_ITEMS, MATERIAL_ITEMS, MAX_HU_VALUE, MIN_HU_VALUE, ROI_TYPE_ITEMS
 from .dicom_export import export_projection_to_dicom, export_voxel_grid_to_dicom
 from .drr import generate_drr_from_hu_volume, resolve_drr_detector_size
-from .tumour_tools import DICOMATOR_OT_tumour_study, DICOMATOR_OT_score_tumour, DICOMATOR_OT_review_tumour
+from .studio import DICOMATOR_OT_studio
+from .viewer import DICOMATOR_OT_viewer, close_view
+from .tumour_tools import DICOMATOR_OT_stage, DICOMATOR_OT_tumour_study, DICOMATOR_OT_score_tumour, DICOMATOR_OT_review_tumour
 from .operators import DICOMATOR_OT_export_dicom
 from .rtdose_export import export_rtdose_to_dicom
 from .rtstruct_export import export_rtstruct_to_dicom
@@ -69,6 +74,9 @@ from .voxelization import voxelize_mesh, voxelize_objects_to_dose, voxelize_obje
 classes = (
     DICOMATOR_PG_properties,
     DICOMATOR_OT_export_dicom,
+    DICOMATOR_OT_studio,
+    DICOMATOR_OT_viewer,
+    DICOMATOR_OT_stage,
     DICOMATOR_OT_tumour_study,
     DICOMATOR_OT_score_tumour,
     DICOMATOR_OT_review_tumour,
@@ -171,6 +179,7 @@ def register() -> None:  # pragma: no cover - Blender registration
 
 
 def unregister() -> None:  # pragma: no cover - Blender registration
+    close_view()
     if hasattr(bpy.types.Scene, "dicomator_props"):
         del bpy.types.Scene.dicomator_props
 

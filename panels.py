@@ -1,6 +1,7 @@
 """UI panel definitions for the DICOMator add-on."""
 from __future__ import annotations
 
+import json
 import math
 import os
 
@@ -8,6 +9,8 @@ import bpy
 from bpy.types import Context, Panel
 from mathutils import Vector
 
+from .studio import ALLOWED, MODELS, configs
+from . import viewer
 from .constants import (
     MAX_TOTAL_VOXELS,
     MRI_MODALITIES,
@@ -265,9 +268,11 @@ class VIEW3D_PT_dicomator_panel(Panel):
 
         mode_row = layout.row(align=True)
         mode_row.prop(props, "ui_mode", expand=True)
-        _draw_mode_notice(layout, props)
-
-        layout.label(text="Synthetic research data only - not clinical", icon='ERROR')
+        if hasattr(props,"workflow"):
+            if _navigation(layout,context,props):
+                return
+        else:
+            _draw_mode_notice(layout,props)
         if not (context.active_object and context.active_object.type == 'MESH'):
             layout.label(text="Select a mesh object to export", icon='INFO')
             return
@@ -302,6 +307,11 @@ class VIEW3D_PT_dicomator_selection_info(Panel):
     bl_category = "DICOMator"
     bl_parent_id = "VIEW3D_PT_dicomator_panel"
     bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls,context):
+        p=context.scene.dicomator_props
+        return not p.settings_query.strip() and (p.workflow=="PATIENT" or (p.workflow=="IMAGING" and p.image_source=="MESH"))
 
     def draw(self, context: Context) -> None:  # pragma: no cover - Blender UI code
         layout = self.layout
@@ -371,6 +381,11 @@ class VIEW3D_PT_dicomator_per_object_hu(Panel):
     bl_category = "DICOMator"
     bl_parent_id = "VIEW3D_PT_dicomator_panel"
 
+    @classmethod
+    def poll(cls,context):
+        p=context.scene.dicomator_props
+        return not p.settings_query.strip() and (p.workflow=="PATIENT")
+
     def draw(self, context: Context) -> None:  # pragma: no cover - Blender UI code
         layout = self.layout
         layout.use_property_split = True
@@ -435,6 +450,11 @@ class VIEW3D_PT_dicomator_patient_info(Panel):
     bl_parent_id = "VIEW3D_PT_dicomator_panel"
     bl_options = {'DEFAULT_CLOSED'}
 
+    @classmethod
+    def poll(cls,context):
+        p=context.scene.dicomator_props
+        return not p.settings_query.strip() and (p.workflow=="PATIENT")
+
     def draw(self, context: Context) -> None:  # pragma: no cover - Blender UI code
         layout = self.layout
         layout.use_property_split = True
@@ -457,6 +477,11 @@ class VIEW3D_PT_dicomator_export_settings(Panel):
     bl_region_type = 'UI'
     bl_category = "DICOMator"
     bl_parent_id = "VIEW3D_PT_dicomator_panel"
+
+    @classmethod
+    def poll(cls,context):
+        p=context.scene.dicomator_props
+        return not p.settings_query.strip() and (p.workflow=="IMAGING" and p.image_source=="MESH")
 
     def draw(self, context: Context) -> None:  # pragma: no cover - Blender UI code
         layout = self.layout
@@ -550,6 +575,8 @@ class VIEW3D_PT_dicomator_artifacts(Panel):
     @classmethod
     def poll(cls, context: Context) -> bool:  # pragma: no cover - Blender UI code
         props = getattr(context.scene, "dicomator_props", None)
+        if getattr(props,"workflow","IMAGING")!="IMAGING" or getattr(props,"image_source","MESH")!="MESH" or getattr(props,"settings_query","").strip():
+            return False
         if props is None or not ui_feature_visible(props, UI_FEATURE_ARTIFACTS):
             return False
         return resolve_export_outputs(props)["image_series"]
@@ -636,63 +663,293 @@ class VIEW3D_PT_dicomator_artifacts(Panel):
             motion_box.prop(props, "motion_severity")
 
 
+def _action(layout, action, text, icon="NONE", key=""):
+    op = layout.operator("dicomator.studio", text=text, icon=icon)
+    op.action = action
+    op.key = key
+
+
+def _stage_button(layout, action, text, icon):
+    layout.operator("dicomator.stage", text=text, icon=icon).action = action
+
+
+def _setting(layout, p, key):
+    row = layout.row(align=True)
+    row.use_property_split = True
+    row.use_property_decorate = False
+    row.prop(p, key)
+    if key in ALLOWED and getattr(p, key) != p.bl_rna.properties[key].default:
+        _action(row, "RESET", "", "LOOP_BACK", key)
+
+
+def _section(layout, p, name, icon):
+    box = layout.box()
+    key = "show_" + name
+    opened = getattr(p, key)
+    row = box.row(align=True)
+    row.prop(p, key, icon="TRIA_DOWN" if opened else "TRIA_RIGHT", emboss=False)
+    row.label(text="", icon=icon)
+    return box if opened else None
+
+
+def _details(box, p, key, fields):
+    if not fields:
+        return
+    attr = "more_" + key
+    if p.ui_mode != "ADVANCED":
+        box.prop(p, attr, icon="PREFERENCES", toggle=True)
+        if not getattr(p, attr):
+            return
+    for field in fields:
+        _setting(box, p, field)
+
+
+def _case(layout, p):
+    box = layout.box()
+    row = box.row(align=True)
+    row.prop(p, "bio_truth", text="", icon="FILE_VOLUME")
+    _stage_button(row, "LOAD", "", "FILE_REFRESH")
+    if p.bio_truth:
+        box.label(text=os.path.basename(os.path.dirname(p.bio_truth)), icon="FILE_FOLDER")
+    if p.case_history:
+        box.prop(p, "show_history", icon="TRIA_DOWN" if p.show_history else "TRIA_RIGHT", emboss=False)
+        if p.show_history:
+            for item in json.loads(p.case_history):
+                _action(box, "REOPEN", os.path.basename(os.path.dirname(item)), "FILE_FOLDER", item)
+    if p.case_status:
+        info = json.loads(p.case_status)
+        box.label(text=" × ".join(map(str, info["shape"])) + f"   ·   {info['spacing']:g} mm", icon="CUBE")
+        box.label(text=f"Viable equivalent   {info['volume']:.3g} cc")
+        box.label(text=f"Hypoxic   {info['hypoxic']:.1%}     Micro   {info['micro']:.1%}")
+        state = "Exported" if info["exported"] else ("Preview" if info["preview"] else "Biology saved")
+        box.label(text=state + "   " + info["channels"], icon="CHECKMARK")
+        box.label(text=f"Case arrays   {info['storage']:.1f} MiB")
+
+
+def _navigation(layout, context, p):
+    row = layout.row(align=True)
+    _action(row, "WORKSPACE", "DICOMator 5", "WORKSPACE")
+    row.label(text="Research only", icon="INFO")
+    for keys in (("PATIENT", "IMAGING", "BIOLOGY"), ("TREATMENT", "ANALYSIS")):
+        bar = layout.row(align=True)
+        for key in keys:
+            bar.prop_enum(p, "workflow", key)
+    layout.prop(p, "settings_query", text="", icon="VIEWZOOM")
+    if p.settings_query.strip():
+        q = p.settings_query.casefold().strip()
+        found = [k for k in sorted(ALLOWED) if q in (p.bl_rna.properties[k].name + " " + k).casefold()]
+        for key in found:
+            _setting(layout, p, key)
+        if not found:
+            layout.label(text="No matching settings")
+        return True
+    if p.bio_truth or p.workflow in {"BIOLOGY", "TREATMENT", "ANALYSIS"} or p.image_source == "STUDY":
+        _case(layout, p)
+    if p.workflow in {"BIOLOGY", "IMAGING", "TREATMENT"}:
+        box = _section(layout, p, "configs", "PRESET")
+        if box:
+            box.prop(p, "config_scope", expand=True)
+            row = box.row(align=True)
+            row.prop(p, "config_name", text="")
+            _action(row, "SAVE", "", "ADD")
+            for key in configs(p):
+                _action(box, "RESTORE", key, "IMPORT", key)
+    if p.workflow == "PATIENT":
+        layout.label(text=_export_summary(_selected_meshes(context)) or "Select anatomy", icon="MESH_DATA")
+        layout.prop(p, "export_directory")
+    elif p.workflow == "IMAGING":
+        layout.prop(p, "image_source", expand=True)
+        row = layout.row(align=True)
+        row.prop(p, "protocol", text="")
+        _action(row, "PROTOCOL", "Apply", "CHECKMARK")
+        if p.image_source == "STUDY":
+            _acquisition(layout, p)
+        else:
+            _draw_mode_notice(layout, p)
+            layout.prop(p, "imaging_modality", text="")
+            return False
+    elif p.workflow == "TREATMENT":
+        box = layout.box()
+        box.label(text="Physical PLAN RT Dose in Gy", icon="FILE_VOLUME")
+        if p.case_status and json.loads(p.case_status)["channels"] != "CT,MR,PT":
+            box.label(text="Missing channels count as hidden", icon="INFO")
+        box.prop(p, "bio_dose")
+        box.prop(p, "bio_fractions")
+        if not p.bio_fractions:
+            box.label(text="Enter the fraction count", icon="INFO")
+        if p.ui_mode != "BASIC" or p.bio_dynamic:
+            _setting(box, p, "bio_dynamic")
+            if p.bio_dynamic:
+                for key in ("bio_interval", "bio_followup", "bio_clonogens"):
+                    _setting(box, p, key)
+        row = layout.row()
+        row.enabled = bool(p.bio_dose and p.bio_truth and p.bio_fractions)
+        row.operator("dicomator.score_tumour", icon="PLAY")
+        layout.label(text="Cell burden only", icon="INFO")
+    elif p.workflow == "ANALYSIS":
+        _analysis(layout, p)
+    return True
+
+
+def _acquisition(layout, p):
+    row = layout.row(align=True)
+    for k, icon in [("ct", "COLORSET_13_VEC"), ("mr", "COLORSET_04_VEC"), ("pt", "COLORSET_03_VEC")]:
+        row.prop(p, "acquire_" + k, toggle=True, icon=icon)
+    if not p.bio_truth:
+        layout.label(text="Load a case or simulate biology", icon="INFO")
+    if p.acquire_ct:
+        _setting(layout, p, "bio_ct")
+        _setting(layout, p, "study_noise")
+        _setting(layout, p, "study_rings")
+    if p.acquire_mr:
+        _setting(layout, p, "bio_mr")
+        layout.label(text="MR contrast   " + (p.imaging_modality if p.imaging_modality in MRI_MODALITIES else "T1"))
+    if p.acquire_pt:
+        for k in ("bio_tracer", "bio_units", "bio_pet", "bio_fwhm", "bio_binning"):
+            _setting(layout, p, k)
+        if p.bio_tracer == "CUSTOM":
+            for k in ("bio_custom_base", "bio_custom_hypoxia", "bio_custom_flow"):
+                _setting(layout, p, k)
+        if p.bio_units == "GML":
+            _setting(layout, p, "bio_weight")
+            _setting(layout, p, "bio_activity")
+        spacing = json.loads(p.case_status)["spacing"] if p.case_status else p.bio_spacing
+        layout.label(text=f"PET pitch   {p.bio_binning * spacing:g} mm")
+        if 0 < p.bio_fwhm < 2 * spacing:
+            layout.label(text="Coarse grid for this blur", icon="ERROR")
+        box = _section(layout, p, "acquisition", "OPTIONS")
+        if box:
+            for k in ("bio_duration", "bio_background", "bio_sensitivity", "bio_rng", "bio_organ_ratio"):
+                _setting(box, p, k)
+            _details(box, p, "acquisition", ("bio_correlation", "bio_attenuation", "bio_scatter"))
+    layout.prop(p, "export_directory")
+    col = layout.column(align=True)
+    col.enabled = bool(p.bio_truth)
+    _stage_button(col, "PREVIEW", "Generate acquisition", "RENDER_STILL")
+    col.operator("dicomator.viewer", text="Review saved images", icon="IMAGE_DATA")
+    export = col.row()
+    info = json.loads(p.case_status or "{}")
+    export.enabled = bool(info.get("preview") and not info.get("exported"))
+    _stage_button(export, "EXPORT", "Export saved acquisition", "EXPORT")
+    layout.label(text="Changes apply to the next acquisition", icon="INFO")
+
+
+def _analysis(layout, p):
+    layout.label(text="Unblinded research view", icon="INFO")
+    layout.operator(
+        "dicomator.viewer", text="Close viewer" if viewer.HANDLE else "Open linked viewer", icon="IMAGE_DATA"
+    )
+    info = json.loads(p.case_status or "{}")
+    if info.get("preview") and not info.get("exported"):
+        _stage_button(layout, "EXPORT", "Export saved acquisition", "EXPORT")
+    box = layout.box()
+    row = box.row(align=True)
+    row.prop(p, "view_base", expand=True)
+    _action(row, "WINDOW", "", "LOOP_BACK")
+    box.prop(p, "view_plan", expand=True)
+    row = box.row(align=True)
+    row.prop(p, "view_width")
+    row.prop(p, "view_level")
+    box.prop(p, "view_layer")
+    box.prop(p, "view_opacity", slider=True)
+    box.prop(p, "view_max")
+    box.prop(p, "view_pet")
+    box.prop(p, "bio_dose", text="Dose")
+    box.prop(p, "view_contours")
+    if p.view_contours:
+        box.prop(p, "view_iso")
+        box.label(text="50% blue · 80% green · 95% gold · 100% red")
+    row = box.row(align=True)
+    for k in ("view_x", "view_y", "view_z"):
+        row.prop(p, k)
+    box.prop(p, "view_angle")
+    if viewer.HANDLE:
+        box.label(text="Click to probe · Wheel to scroll · Esc closes")
+        for value in p.view_readout.splitlines():
+            box.label(text=value)
+    box = layout.box()
+    box.label(text="Compare scores", icon="GRAPH")
+    box.prop(p, "report_a")
+    box.prop(p, "report_b")
+    _action(box, "COMPARE", "Compare plans", "ARROW_LEFTRIGHT")
+    if p.comparison:
+        summary = json.loads(p.comparison)
+        if summary["paths"] == [p.report_a, p.report_b]:
+            a, b = summary["fractions"]
+            box.label(text=f"A   {a} fx     B   {b} fx")
+            for label, left, right in summary["rows"]:
+                box.label(text=label)
+                row = box.row(align=True)
+                for entry in (f"A {left:.3g}", f"B {right:.3g}", f"Δ {right - left:+.3g}"):
+                    row.label(text=entry)
+    if p.ui_mode == "ADVANCED":
+        layout.prop(p, "bio_field")
+        layout.prop(p, "bio_slice")
+        layout.operator("dicomator.review_tumour")
+
+
 class VIEW3D_PT_dicomator_tumour(Panel):
-    bl_label = "Tumour Research"
+    bl_label = "Tumour model"
     bl_idname = "VIEW3D_PT_dicomator_tumour"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "DICOMator"
     bl_parent_id = "VIEW3D_PT_dicomator_panel"
-    bl_options = {"DEFAULT_CLOSED"}
 
-    def draw(self, context) -> None:
+    @classmethod
+    def poll(cls, context):
+        p = context.scene.dicomator_props
+        return p.workflow == "BIOLOGY" and not p.settings_query.strip()
+
+    def draw(self, context):
+        p = context.scene.dicomator_props
         layout = self.layout
-        props = context.scene.dicomator_props
-        layout.label(text="Synthetic research only", icon="INFO")
-        box = layout.box()
-        box.label(text="Disease and invasion")
-        box.prop(props, "bio_tissue")
-        box.prop(props, "bio_seed")
-        box.prop(props, "bio_spacing")
-        box.prop(props, "bio_days")
-        box.prop(props, "bio_extent")
-        box.prop(props, "bio_fraction")
-        box.prop(props, "bio_micro")
-        box.prop(props, "bio_diffusion")
-        box.prop(props, "bio_growth")
-        box = layout.box()
-        box.label(text="Vasculature and oxygen")
-        box.prop(props, "bio_vessels")
-        box.prop(props, "bio_base")
-        box.prop(props, "bio_angio")
-        box.prop(props, "bio_supply")
-        box.prop(props, "bio_consumption")
-        box = layout.box()
-        box.label(text="Radiosensitivity")
-        box.prop(props, "bio_alpha")
-        box.prop(props, "bio_beta")
-        box.prop(props, "bio_oer")
-        box.prop(props, "bio_half")
-        box = layout.box()
-        box.label(text="Signal cutoffs and PET")
-        box.prop(props, "bio_ct")
-        box.prop(props, "bio_mr")
-        box.prop(props, "bio_pet")
-        box.prop(props, "bio_fwhm")
-        box.prop(props, "bio_rng")
-        layout.prop(props, "export_directory")
-        layout.operator("dicomator.tumour_study")
-        box = layout.box()
-        box.label(text="Unblinded review")
-        box.prop(props, "bio_truth")
-        box.prop(props, "bio_field")
-        box.prop(props, "bio_slice")
-        box.operator("dicomator.review_tumour")
-        box = layout.box()
-        box.label(text="Cell survival only")
-        box.prop(props, "bio_dose")
-        box.prop(props, "bio_fractions")
-        box.operator("dicomator.score_tumour")
+        row = layout.row(align=True)
+        row.prop(p, "tumour_model", text="")
+        _action(row, "MODEL", "Apply", "CHECKMARK")
+        if p.tumour_model in MODELS:
+            layout.label(text=MODELS[p.tumour_model][1], icon="INFO")
+            layout.label(text="Illustrative, unvalidated demo values")
+        for name, icon, basic, advanced in (
+            ("definition", "MESH_DATA", ("bio_tissue", "bio_seed", "bio_days", "bio_spacing"), ("bio_organ",)),
+            ("invasion", "MOD_PARTICLES", ("bio_growth", "bio_diffusion"), ("bio_extent", "bio_fraction", "bio_micro")),
+            (
+                "micro",
+                "META_BALL",
+                ("bio_vessels", "bio_base", "bio_supply", "bio_angio"),
+                (
+                    "bio_consumption",
+                    "bio_transport",
+                    "bio_regression",
+                    "bio_compression",
+                    "bio_necrosis",
+                    "bio_necrosis_po2",
+                ),
+            ),
+            ("response", "LIGHT_SUN", ("bio_alpha", "bio_beta", "bio_oer"), ("bio_half", "bio_clonogen_bias")),
+        ):
+            box = _section(layout, p, name, icon)
+            if box:
+                for key in basic:
+                    _setting(box, p, key)
+                _details(box, p, name, advanced)
+        objects = [o for o in (p.bio_tissue, p.bio_seed, p.bio_vessels, p.bio_organ) if o and o.type == "MESH"]
+        if len(objects) >= 2:
+            dims = _selection_bounds(objects)
+            grid = [math.ceil(1000 * v / p.bio_spacing) + 2 for v in dims]
+            size = math.prod(grid)
+            layout.label(text="Estimate   " + " × ".join(map(str, grid)), icon="CUBE")
+            layout.label(text=f"One float64 field   {size * 8 / 1048576:.1f} MiB")
+            if max(grid) > 512 or size > 2500000:
+                layout.label(text="Grid may exceed limits", icon="ERROR")
+        else:
+            layout.label(text="Assign closed tissue and seed meshes", icon="INFO")
+        layout.prop(p, "export_directory")
+        if p.geometry_status:
+            layout.label(text=p.geometry_status, icon="CHECKMARK")
+        _stage_button(layout, "VALIDATE", "Check geometry", "CHECKMARK")
+        _stage_button(layout, "SIMULATE", "Simulate and save biology", "PLAY")
+        layout.operator("dicomator.tumour_study", text="Quick export CT + MR + PET", icon="EXPORT")
 
 
 __all__ = [

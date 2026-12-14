@@ -636,7 +636,7 @@ class DICOMATOR_OT_export_dicom(Operator):
                 {'WARNING'},
                 (
                     f"{UI_MODE_LABELS[ui_mode_of(props)]} mode is not applying: "
-                    f"{', '.join(suppressed)}. Switch to Advanced mode to use them."
+                    f"{', '.join(suppressed)}. Switch to Research mode to use them."
                 ),
             )
 
@@ -648,7 +648,7 @@ class DICOMATOR_OT_export_dicom(Operator):
             hint = (
                 ""
                 if ui_feature_visible(props, UI_FEATURE_RT_DOSE)
-                else "; the DICOM Type of each mesh is set in Advanced mode"
+                else "; the DICOM Type of each mesh is set in Research mode"
             )
             self.report(
                 {'ERROR'},
@@ -992,7 +992,7 @@ class DICOMATOR_OT_export_dicom(Operator):
                         f"Voxel grid too large: {size_text} "
                         f"Limits: {describe_grid_limits()}. "
                         "Increase the voxel spacing or enable 'Allow Oversized Grids' "
-                        "in the Export panel (Advanced mode)."
+                        "in the Export panel (Research mode)."
                     )
                 }
             self.report(

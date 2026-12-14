@@ -60,74 +60,434 @@ def update_object_material(self, context: bpy.types.Context) -> None:
     apply_material_intensity(self, modality)
 
 
+def reset_fraction_count(self, context) -> None:
+    """Require a fresh explicit fraction count after changing the dose file."""
+    self.bio_fractions = 0
+    self.view_plan = "OFF"
+
+
+def reset_treatment(self, context) -> None:
+    """Prevent carrying a treatment across truth datasets."""
+    self.case_status = ""
+    self.view_plan = "OFF"
+    self.report_a = self.report_b = self.comparison = ""
+    self.bio_dose = ""
+    self.bio_fractions = 0
+
+
 class DICOMATOR_PG_properties(bpy.types.PropertyGroup):
     """Properties exposed in the DICOMator UI."""
+
+    workflow: bpy.props.EnumProperty(
+        name="Task",
+        items=[
+            ("PATIENT", "Patient", "Case and anatomy", "USER", 0),
+            ("IMAGING", "Imaging", "Protocols and acquisition", "IMAGE_DATA", 1),
+            ("BIOLOGY", "Biology", "Create a tumour phantom", "META_BALL", 2),
+            ("TREATMENT", "Treatment", "Score a plan", "MOD_PHYSICS", 3),
+            ("ANALYSIS", "Analysis", "Inspect images and compare plans", "GRAPH", 4),
+        ],
+        default="IMAGING",
+    )
+    image_source: bpy.props.EnumProperty(
+        name="Source",
+        items=[("MESH", "Meshes", "Selected Blender geometry"), ("STUDY", "Study", "Reuse saved biology")],
+    )
+    protocol: bpy.props.EnumProperty(
+        name="Protocol",
+        items=[
+            ("PLANNING", "Planning CT", "2 mm grid"),
+            ("DIAGNOSTIC", "Diagnostic CT", "1 mm grid"),
+            ("LOW", "Low-dose CT", "Increased noise"),
+            ("CBCT", "CBCT", "Noise and ring proxies"),
+            ("MRI_T1", "T1", "Spin echo contrast"),
+            ("MRI_T2", "T2", "T2 contrast"),
+            ("FLAIR", "FLAIR", "Fluid suppression"),
+            ("T1C", "T1+C", "Enhancement proxy"),
+            ("DWI", "DWI", "Diffusion proxy"),
+            ("FDG", "FDG PET", "Synthetic metabolism"),
+            ("FET", "FET PET", "Transport proxy"),
+            ("FMISO", "FMISO PET", "Hypoxia proxy"),
+            ("FAZA", "FAZA PET", "Hypoxia proxy"),
+            ("AP", "AP DRR", "Anterior to posterior"),
+            ("LAT", "Lateral DRR", "Right to left"),
+            ("BEV", "Beam’s eye DRR", "Use the active camera"),
+        ],
+    )
+    tumour_model: bpy.props.EnumProperty(
+        name="Model",
+        items=[
+            ("CUSTOM", "Custom", "Keep current parameters"),
+            ("GBM", "Glioblastoma", "Diffuse scenario"),
+            ("MET", "Brain metastasis", "Compact scenario"),
+            ("PROSTATE", "Prostate", "Slow growth scenario"),
+            ("HN", "Head and neck", "Hypoxic scenario"),
+            ("LUNG", "NSCLC", "Heterogeneous supply scenario"),
+        ],
+    )
+    settings_query: bpy.props.StringProperty(name="Find settings", options={"SKIP_SAVE"})
+    config_name: bpy.props.StringProperty(name="Preset name", default="My protocol")
+    config_scope: bpy.props.EnumProperty(
+        name="Save", items=[("ACQ", "Acquisition", "Imaging only"), ("FULL", "Configuration", "Imaging and model")]
+    )
+    saved_configs: bpy.props.StringProperty(options={"HIDDEN"})
+    case_status: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    comparison: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    report_a: bpy.props.StringProperty(name="Plan A", subtype="FILE_PATH")
+    report_b: bpy.props.StringProperty(name="Plan B", subtype="FILE_PATH")
+    acquire_ct: bpy.props.BoolProperty(name="CT", default=True)
+    acquire_mr: bpy.props.BoolProperty(name="MR", default=True)
+    acquire_pt: bpy.props.BoolProperty(name="PET", default=True)
+    study_noise: bpy.props.FloatProperty(name="CT noise (HU)", min=0, max=200, default=0)
+    study_rings: bpy.props.BoolProperty(name="CT ring artefact")
+    view_plan: bpy.props.EnumProperty(
+        name="Response",
+        items=[
+            ("OFF", "None", "Dose alone"),
+            ("A", "Plan A", "Load response maps from A"),
+            ("B", "Plan B", "Load response maps from B"),
+        ],
+    )
+    case_history: bpy.props.StringProperty(options={"HIDDEN"})
+    show_history: bpy.props.BoolProperty(name="Recent studies")
+    geometry_status: bpy.props.StringProperty(options={"SKIP_SAVE"})
+    view_base: bpy.props.EnumProperty(
+        name="Anatomy", items=[("CT", "CT", ""), ("MR", "MR", ""), ("TISSUE", "Tissue", "")]
+    )
+    view_layer: bpy.props.EnumProperty(
+        name="Overlay",
+        items=[
+            ("NONE", "None", ""),
+            ("MR", "MR", ""),
+            ("CT", "CT", ""),
+            ("PT", "PET", ""),
+            ("density", "Tumour density", ""),
+            ("vascular", "Vasculature", ""),
+            ("po2_mmhg", "Oxygen", ""),
+            ("alpha_per_gy", "Alpha", ""),
+            ("beta_per_gy2", "Beta", ""),
+            ("omf", "Oxygen modifier", ""),
+            ("microscopic", "Microscopic", ""),
+            ("pet_exclusive", "PET-exclusive", ""),
+            ("dose", "Dose (Gy)", ""),
+            ("end_density", "After treatment", ""),
+            ("followup_density", "Follow-up", ""),
+        ],
+    )
+    view_width: bpy.props.FloatProperty(name="Window", default=400, min=0.01, max=100000)
+    view_level: bpy.props.FloatProperty(name="Level", default=40, min=-2000, max=100000)
+    view_opacity: bpy.props.FloatProperty(name="Opacity", default=0.65, min=0, max=1, subtype="FACTOR")
+    view_max: bpy.props.FloatProperty(name="Overlay max (0 auto)", default=0, min=0)
+    view_iso: bpy.props.FloatProperty(
+        name="Isodose reference (Gy)", default=0, min=0, description="0 uses peak dose. Draw 50%, 80%, 95% and 100%"
+    )
+    view_contours: bpy.props.BoolProperty(name="Isodose lines", default=True)
+    view_pet: bpy.props.BoolProperty(name="Fuse PET", default=False, description="Add PET alongside another overlay")
+    view_x: bpy.props.IntProperty(name="X", min=0, max=511)
+    view_y: bpy.props.IntProperty(name="Y", min=0, max=511)
+    view_z: bpy.props.IntProperty(name="Z", min=0, max=511)
+    view_angle: bpy.props.IntProperty(name="3D angle (°)", default=25, min=-180, max=180)
+    view_readout: bpy.props.StringProperty(options={"SKIP_SAVE"})
+    show_definition: bpy.props.BoolProperty(name="Tumour definition", default=True)
+    more_definition: bpy.props.BoolProperty(name="Advanced settings")
+    show_invasion: bpy.props.BoolProperty(name="Invasion and growth", default=False)
+    more_invasion: bpy.props.BoolProperty(name="Advanced settings")
+    show_micro: bpy.props.BoolProperty(name="Microenvironment", default=False)
+    more_micro: bpy.props.BoolProperty(name="Advanced settings")
+    show_response: bpy.props.BoolProperty(name="Radiosensitivity", default=False)
+    more_response: bpy.props.BoolProperty(name="Advanced settings")
+    show_acquisition: bpy.props.BoolProperty(name="Acquisition details", default=False)
+    more_acquisition: bpy.props.BoolProperty(name="Advanced settings")
+    show_configs: bpy.props.BoolProperty(name="Saved configurations", default=False)
 
     bio_tissue: bpy.props.PointerProperty(name="Tissue domain", type=bpy.types.Object)
     bio_seed: bpy.props.PointerProperty(name="Tumour seed", type=bpy.types.Object)
     bio_vessels: bpy.props.PointerProperty(name="Vascular sources (optional)", type=bpy.types.Object)
     bio_spacing: bpy.props.FloatProperty(
-        name="Voxel size (mm)", default=2.0, min=0.5, max=10,
+        name="Voxel size (mm)",
+        default=2.0,
+        min=0.5,
+        max=10,
     )
     bio_days: bpy.props.IntProperty(
-        name="Days", default=14, min=0, max=365,
+        name="Days",
+        default=14,
+        min=0,
+        max=365,
     )
     bio_extent: bpy.props.FloatProperty(
-        name="Initial halo (mm)", default=8.0, min=0, max=100,
+        description="Maximum initial invasion distance through tissue from a seed surface",
+        name="Initial halo (mm)",
+        default=8.0,
+        min=0,
+        max=100,
     )
     bio_fraction: bpy.props.FloatProperty(
-        name="Halo density", default=0.02, min=0, max=0.5,
+        name="Halo density",
+        default=0.02,
+        min=0,
+        max=0.5,
     )
     bio_micro: bpy.props.FloatProperty(
-        name="Microscopic cutoff", default=0.05, min=0, max=1,
+        name="Microscopic cutoff",
+        default=0.05,
+        min=0,
+        max=1,
     )
     bio_diffusion: bpy.props.FloatProperty(
-        name="Invasion (mm²/day)", default=0.2, min=0, max=10,
+        description="Invasion D in ∂ρ/∂t = D ∇²ρ, measured in mm²/day",
+        name="Invasion (mm²/day)",
+        default=0.2,
+        min=0,
+        max=10,
     )
     bio_growth: bpy.props.FloatProperty(
-        name="Growth (/day)", default=0.08, min=0, max=2,
+        description="Logistic rate r in dρ/dt = r × oxygen fraction × ρ(1−ρ)",
+        name="Growth (/day)",
+        default=0.08,
+        min=0,
+        max=2,
     )
     bio_base: bpy.props.FloatProperty(
-        name="Baseline vascular fraction", default=0.25, min=0, max=1,
+        name="Baseline vascular fraction",
+        default=0.25,
+        min=0,
+        max=1,
     )
     bio_angio: bpy.props.FloatProperty(
-        name="Angiogenesis (/day)", default=0.1, min=0, max=2,
+        description="Rate of vessel recruitment under hypoxia with vascular support",
+        name="Angiogenesis (/day)",
+        default=0.1,
+        min=0,
+        max=2,
     )
     bio_supply: bpy.props.FloatProperty(
-        name="Supply pO₂ (mmHg)", default=40.0, min=0.1, max=150,
+        description="Oxygen pressure at full perfusion without consumption",
+        name="Supply pO₂ (mmHg)",
+        default=40.0,
+        min=0.1,
+        max=150,
     )
     bio_consumption: bpy.props.FloatProperty(
-        name="Relative oxygen demand", default=2.0, min=0, max=20,
+        name="Relative oxygen demand",
+        default=2.0,
+        min=0,
+        max=20,
     )
     bio_alpha: bpy.props.FloatProperty(
-        name="Oxic α (/Gy)", default=0.3, min=0, max=5,
+        description="Oxic linear coefficient. Effective α = α × OMF",
+        name="Oxic α (/Gy)",
+        default=0.3,
+        min=0,
+        max=5,
     )
     bio_beta: bpy.props.FloatProperty(
-        name="Oxic β (/Gy²)", default=0.03, min=0, max=1,
+        description="Oxic quadratic coefficient. Effective β = β × OMF²",
+        name="Oxic β (/Gy²)",
+        default=0.03,
+        min=0,
+        max=1,
     )
     bio_oer: bpy.props.FloatProperty(
-        name="Maximum OER", default=3.0, min=1, max=5,
+        name="Maximum OER",
+        default=3.0,
+        min=1,
+        max=5,
     )
     bio_half: bpy.props.FloatProperty(
-        name="Half-response (mmHg)", default=3.0, min=0.01, max=100,
+        description="K in OMF = (p + K/OERmax)/(p + K), where p is oxygen pressure",
+        name="Half-response (mmHg)",
+        default=3.0,
+        min=0.01,
+        max=100,
     )
     bio_ct: bpy.props.FloatProperty(
-        name="CT cutoff", default=0.3, min=0, max=1,
+        name="CT cutoff",
+        default=0.3,
+        min=0,
+        max=1,
     )
     bio_mr: bpy.props.FloatProperty(
-        name="MR cutoff", default=0.12, min=0, max=1,
+        name="MR cutoff",
+        default=0.12,
+        min=0,
+        max=1,
     )
     bio_pet: bpy.props.FloatProperty(
-        name="PET cutoff", default=0.01, min=0, max=1,
+        name="PET cutoff",
+        default=0.01,
+        min=0,
+        max=1,
     )
     bio_fwhm: bpy.props.FloatProperty(
-        name="PET FWHM (mm)", default=5.0, min=0, max=20,
+        description="Resolution before PET binning. Gaussian σ = FWHM / 2.355",
+        name="PET FWHM (mm)",
+        default=5.0,
+        min=0,
+        max=20,
     )
     bio_rng: bpy.props.IntProperty(
-        name="PET noise seed", default=42, min=0, max=2147483647,
+        name="PET noise seed",
+        default=42,
+        min=0,
+        max=2147483647,
     )
     bio_fractions: bpy.props.IntProperty(
-        name="Equal fractions", default=0, min=0, max=200,
+        name="Equal fractions",
+        default=0,
+        min=0,
+        max=200,
+    )
+    bio_organ: bpy.props.PointerProperty(name="Background organ", type=bpy.types.Object)
+    bio_tracer: bpy.props.EnumProperty(
+        name="Synthetic contrast",
+        default="DENSITY",
+        items=[
+            ("DENSITY", "Density", "Linear uptake"),
+            ("FDG", "FDG", "Metabolism proxy"),
+            ("FET", "FET", "Transport proxy"),
+            ("FMISO", "FMISO", "Delivered hypoxia proxy"),
+            ("FAZA", "FAZA", "Delivered hypoxia proxy"),
+            ("CUSTOM", "Custom", "Linear mixture"),
+        ],
+    )
+    bio_units: bpy.props.EnumProperty(
+        name="PET units",
+        default="CNTS",
+        items=[("CNTS", "Counts", ""), ("BQML", "Bq/mL", ""), ("GML", "SUVbw", "Synthetic body weight SUV")],
+    )
+    bio_dynamic: bpy.props.BoolProperty(name="Simulate treatment course", default=False)
+    bio_transport: bpy.props.FloatProperty(
+        name="Oxygen transport (mm)",
+        default=1.0,
+        min=0,
+        max=5,
+    )
+    bio_regression: bpy.props.FloatProperty(
+        name="Regression (/day)",
+        default=0.0,
+        min=0,
+        max=2,
+    )
+    bio_compression: bpy.props.FloatProperty(
+        name="Vessel compression",
+        default=0.0,
+        min=0,
+        max=10,
+    )
+    bio_necrosis: bpy.props.FloatProperty(
+        name="Hypoxic days to necrosis (0 off)",
+        default=0.0,
+        min=0,
+        max=365,
+    )
+    bio_necrosis_po2: bpy.props.FloatProperty(
+        name="Necrosis threshold (mmHg)",
+        default=2.0,
+        min=0,
+        max=100,
+    )
+    bio_binning: bpy.props.IntProperty(
+        name="PET voxel multiple",
+        default=1,
+        min=1,
+        max=8,
+    )
+    bio_duration: bpy.props.FloatProperty(
+        name="Acquisition (s)",
+        default=1.0,
+        min=0.01,
+        max=3600,
+    )
+    bio_background: bpy.props.FloatProperty(
+        name="Background (Bq/mL)",
+        default=2500.0,
+        min=1,
+        max=100000,
+    )
+    bio_weight: bpy.props.FloatProperty(
+        name="Phantom mass (kg)",
+        default=70.0,
+        min=1,
+        max=300,
+    )
+    bio_activity: bpy.props.FloatProperty(
+        name="Activity at scan (MBq)",
+        default=175.0,
+        min=0.1,
+        max=2000,
+    )
+    bio_sensitivity: bpy.props.FloatProperty(
+        name="Effective counts / (Bq s)",
+        default=5.0,
+        min=0.001,
+        max=100,
+    )
+    bio_correlation: bpy.props.FloatProperty(
+        name="Post-filter FWHM (mm)",
+        default=0.0,
+        min=0,
+        max=20,
+    )
+    bio_attenuation: bpy.props.FloatProperty(
+        name="Attenuation (/mm)",
+        default=0.0,
+        min=0,
+        max=0.1,
+    )
+    bio_scatter: bpy.props.FloatProperty(
+        name="Scatter fraction",
+        default=0.0,
+        min=0,
+        max=1,
+    )
+    bio_organ_ratio: bpy.props.FloatProperty(
+        name="Organ / background",
+        default=1.0,
+        min=0,
+        max=100,
+    )
+    bio_custom_base: bpy.props.FloatProperty(
+        name="Density weight",
+        default=1.0,
+        min=0,
+        max=10,
+    )
+    bio_custom_hypoxia: bpy.props.FloatProperty(
+        name="Hypoxia weight",
+        default=0.0,
+        min=0,
+        max=10,
+    )
+    bio_custom_flow: bpy.props.FloatProperty(
+        name="Perfusion weight",
+        default=0.0,
+        min=0,
+        max=10,
+    )
+    bio_clonogen_bias: bpy.props.FloatProperty(
+        name="Hypoxic clonogen enrichment",
+        default=0.0,
+        min=0,
+        max=10,
+    )
+    bio_interval: bpy.props.IntProperty(
+        name="Days between fractions",
+        default=1,
+        min=0,
+        max=30,
+    )
+    bio_followup: bpy.props.IntProperty(
+        name="Regrowth days",
+        default=0,
+        min=0,
+        max=730,
+    )
+    bio_clonogens: bpy.props.FloatProperty(
+        name="Peak clonogens/mm³ (0 disables TCP)",
+        default=0.0,
+        min=0,
+        max=10000000,
     )
     bio_field: bpy.props.EnumProperty(
         name="Truth field",
@@ -140,19 +500,23 @@ class DICOMATOR_PG_properties(bpy.types.PropertyGroup):
             ("beta_per_gy2", "Effective β", ""),
             ("microscopic", "Microscopic disease", ""),
             ("ct_mr_occult", "Below CT and MR cutoffs", ""),
+            ("pet_exclusive", "PET-only signal input", ""),
+            ("necrotic", "Necrotic mask", ""),
+            ("perfusion", "Perfusion proxy", ""),
+            ("clonogen_fraction", "Relative clonogenicity", ""),
             ("all_occult", "Below all cutoffs", ""),
         ],
     )
     bio_slice: bpy.props.FloatProperty(name="Axial position (%)", min=0, max=100, default=50)
-    bio_dose: bpy.props.StringProperty(name="PLAN RTDOSE", subtype="FILE_PATH")
-    bio_truth: bpy.props.StringProperty(name="Truth NPZ", subtype="FILE_PATH")
+    bio_dose: bpy.props.StringProperty(name="PLAN RTDOSE", subtype="FILE_PATH", update=reset_fraction_count)
+    bio_truth: bpy.props.StringProperty(name="Truth NPZ", subtype="FILE_PATH", update=reset_treatment)
 
     ui_mode: bpy.props.EnumProperty(
         name="Mode",
         description=(
             "How much of the DICOMator interface is shown. Basic exports a plain "
-            "synthetic image series, Intermediate adds artifacts and 4D export, and "
-            "Advanced exposes every setting. Settings a mode hides stay stored but "
+            "synthetic image series, Advanced adds artifacts and 4D export, and "
+            "Research exposes every setting. Settings a mode hides stay stored but "
             "are not applied to the export"
         ),
         items=UI_MODE_ITEMS,
