@@ -387,3 +387,53 @@ def test_roi_colour_matches_the_material_colour_shown_in_the_viewport():
     assert colour(object_with_colour(2.0, -1.0, 0.0), 0) == (255, 0, 0)
     # No material: the palette fallback is already display-referred.
     assert colour(SimpleNamespace(material_slots=[]), 1) == (255, 165, 0)
+
+
+def test_ambiguous_fill_test_is_retried_at_another_interior_point():
+    from types import SimpleNamespace
+
+    corners = [SimpleNamespace(x=x, y=y) for x, y in ((0.0, 0.0), (3.0, 0.0), (0.0, 3.0))]
+    probes = []
+
+    def grazes_once(x, y, _z):
+        probes.append((x, y))
+        return None if len(probes) == 1 else True
+
+    assert rtstruct_export._triangle_is_filled(*corners, 0.0, grazes_once) is True
+    assert len(set(probes)) == 2
+    assert rtstruct_export._triangle_is_filled(*corners, 0.0, lambda *_: None) is None
+    for weights in rtstruct_export._TRIANGLE_PROBE_WEIGHTS:
+        assert min(weights) > 0 and sum(weights) == pytest.approx(1)
+
+
+def test_unresolvable_slice_is_omitted_with_a_warning(tmp_path, monkeypatch):
+    """One ambiguous slice must not discard the other slices or the export."""
+    from types import SimpleNamespace
+
+    def fake_extract(obj, z_positions_m, depsgraph, *, apply_modifiers=True):
+        yield 1, 1
+        # Only slices with several loops need their overlaps resolved.
+        return {float(z): [_loop_at(z), _loop_at(z)] for z in z_positions_m}, 0
+
+    def resolve(loops, z_m, is_filled):
+        if abs(z_m - _z_for_slice(0)) < 1e-9:
+            raise ValueError("Ambiguous")
+        return loops[:1]
+
+    monkeypatch.setattr(rtstruct_export, "_extract_contours_iter", fake_extract)
+    monkeypatch.setattr(rtstruct_export, "_resolve_slice_boundaries", resolve)
+    monkeypatch.setattr(rtstruct_export, "object_fill_test", lambda *a, **k: lambda *_: True)
+    obj = SimpleNamespace(name="Body", material_slots=[], dicomator_roi_type="ORGAN")
+    generator = rtstruct_export.export_rtstruct_to_dicom_iter(
+        [obj], SimpleNamespace(z=BBOX_MIN_Z_M), (0.001, 0.001, VZ_M), 3, str(tmp_path), None,
+    )
+    while True:
+        try:
+            next(generator)
+        except StopIteration as stop:
+            result = stop.value
+            break
+    assert "error" not in result, result
+    assert any("omitted on 1 slice" in message for message in result["warnings"])
+    ds = pydicom.dcmread(tmp_path / "RTStruct.dcm")
+    assert len(ds.ROIContourSequence[0].ContourSequence) == 2

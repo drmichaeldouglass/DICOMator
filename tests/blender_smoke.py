@@ -650,6 +650,57 @@ def _assert_research_workspace() -> None:
         DICOMator.unregister()
 
 
+def _assert_grazing_rays_do_not_abort_rtstruct() -> None:
+    """Overlapping tori whose shared edges are grazed by fill-test rays."""
+    parts = []
+    for x in (0.0, 0.03):
+        bpy.ops.mesh.primitive_torus_add(major_radius=0.03, minor_radius=0.01, location=(x, 0, 0))
+        parts.append(bpy.context.object)
+    for part in parts:
+        part.select_set(True)
+    bpy.ops.object.join()
+    bpy.context.view_layer.update()
+    volume, origin, dimensions = DICOMator.voxelize_objects_to_hu([bpy.context.object], 0.001)
+    with tempfile.TemporaryDirectory() as root:
+        result = DICOMator.export_rtstruct_to_dicom(
+            [bpy.context.object], origin, 0.001, dimensions[2], root,
+            bpy.context.evaluated_depsgraph_get(),
+        )
+        assert "success" in result and not result["warnings"], result
+        ds = pydicom.dcmread(Path(root) / "RTStruct.dcm")
+        planes = {float(c.ContourData[2]) for c in ds.ROIContourSequence[0].ContourSequence}
+        assert len(planes) == np.count_nonzero((volume == 0).any(axis=(0, 1)))
+
+
+def _assert_axial_review_and_distant_study() -> None:
+    """Anterior is up in the Image Editor; a phantom metres from the origin loads."""
+    from DICOMator import viewer
+
+    DICOMator.register()
+    try:
+        p = bpy.context.scene.dicomator_props
+        bpy.ops.mesh.primitive_cube_add(size=0.04, location=(3.3, 0.123, 0))
+        p.bio_tissue = bpy.context.object
+        bpy.ops.mesh.primitive_cube_add(size=0.008, location=(3.3, 0.113, 0))
+        p.bio_seed = bpy.context.object
+        p.bio_vessels = p.bio_organ = None
+        p.bio_days, p.bio_extent, p.bio_field, p.bio_slice = 0, 0, "density", 50
+        with tempfile.TemporaryDirectory() as root:
+            p.export_directory = root
+            assert bpy.ops.dicomator.tumour_study() == {"FINISHED"}
+            data = viewer.load_volumes(p)
+            before = set(bpy.data.images)
+            assert bpy.ops.dicomator.review_tumour() == {"FINISHED"}
+            image = next(im for im in bpy.data.images if im not in before)
+            pixels = np.array(image.pixels[:]).reshape(image.size[1], image.size[0], 4)[:, :, 0]
+            index = round((data["density"].shape[2] - 1) / 2)
+            expected = viewer.plane(data["density"], (0, 0, index), 0)
+            np.testing.assert_array_equal(pixels > 0.5, expected > 0.3)
+            assert np.argwhere(pixels > 0.5)[:, 0].min() > image.size[1] / 2
+    finally:
+        DICOMator.unregister()
+
+
 def main() -> None:
     assert constants.ensure_pydicom_available(), constants.get_pydicom_error()
     _assert_failed_registration_rolls_back()
@@ -666,6 +717,8 @@ def main() -> None:
     _assert_export_regressions()
     _assert_tumour_study()
     _assert_research_workspace()
+    _assert_grazing_rays_do_not_abort_rtstruct()
+    _assert_axial_review_and_distant_study()
     print(f"DICOMator Blender smoke test passed in Blender {bpy.app.version_string}")
 
 

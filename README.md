@@ -210,7 +210,7 @@ Add a 15 mm radius Cortical Bone sphere at X = 30 mm inside the soft tissue sphe
 | Low-dose CT | 1.5 / 2 mm | 35 HU | Sample a uniform region away from the insert to see the increased spread. |
 | CBCT | 1 / 2 mm | 25 HU plus rings | Disable Rings and repeat with the same seed to isolate the circular pattern. |
 
-These are example settings. In **Study**, CT retains the saved biology grid and uses the protocol's noise and ring settings.
+These are example settings. In **Study**, CT retains the saved biology grid and uses the protocol's noise and ring settings. Rings and noise have separate random streams, so the same comparison works there.
 
 ### CT with artifacts
 
@@ -395,7 +395,7 @@ Differences use unrounded values. **All residual** is the static result. **End b
 
 ![Plan B end-of-treatment density over MR with the original tumour still visible in the 3D reference view](docs/assets/ui-response.jpg)
 
-For a single axial image, use **Research → Analysis**, choose a field and slice, and click **Load slice in Images**. Select the result in Blender's Image Editor. The display divides values by the field maximum. Use the original arrays for quantitative analysis.
+For a single axial image, use **Research → Analysis**, choose a field and slice, and click **Load slice in Images**. Select the result in Blender's Image Editor. Anterior is at the top, as in the linked viewer. The display divides values by the field maximum. Use the original arrays for quantitative analysis.
 
 ### Biology and ground truth
 
@@ -426,9 +426,9 @@ The seeded Poisson mean equals activity in Bq/mL × voxel volume in mL × acquis
 
 ### Comparing plans
 
-Selecting another truth archive clears treatment inputs. Selecting another dose clears the fraction count. Use identity-oriented axial PHYSICAL PLAN RTDOSE in Gy in the same frame. The scorer interpolates in patient millimetres, supports nonuniform or reversed slice spacing and rejects incomplete disease coverage. The fraction count is supplied by the researcher.
+Selecting another truth archive clears treatment inputs. Selecting another dose clears the fraction count. Use identity-oriented axial PHYSICAL PLAN RTDOSE in Gy in the same frame. The scorer interpolates in patient millimetres, supports nonuniform or reversed slice spacing and rejects incomplete disease coverage. Trace disease outside the grid is treated as unirradiated (0 Gy) and accepted only while it stays within 0.01% of the surviving burden, overall and in each scored group. The fraction count is supplied by the researcher.
 
-The static score averages exp(−αD − βD²/n) with pre-treatment density weights for n identical fractions. `residual_relative_to_total` uses the whole initial burden as denominator. Older truth archives support static scoring. For new studies, **Simulate treatment course** optionally splits the plan equally, applies each exposure and evolves invasion, repopulation, vessel state and oxygen between fractions. Zero-day spacing freezes biology between exposures. Complete repair between exposures is assumed. The course requires coverage of any new disease at each exposure. The output includes a JSON history and separate end-of-treatment and follow-up density arrays on the truth grid.
+The static score averages exp(−αD − βD²/n) with pre-treatment density weights for n identical fractions. `residual_relative_to_total` uses the whole initial burden as denominator. Older truth archives support static scoring. For new studies, **Simulate treatment course** optionally splits the plan equally, applies each exposure and evolves invasion, repopulation, vessel state and oxygen between fractions. Zero-day spacing freezes biology between exposures. Complete repair between exposures is assumed. The course applies the same coverage check to the total burden at each exposure. The output includes a JSON history and separate end-of-treatment and follow-up density arrays on the truth grid.
 
 The optional Poisson TCP is exp(−expected survivors), using the supplied peak clonogens/mm³, voxel volume, fixed relative clonogenicity and final viable density. Zero disables TCP. Follow-up records the first whole day that burden returns to baseline, or null if unobserved. This is a model threshold crossing. No clinical recurrence or overall survival inference is supported.
 
@@ -659,6 +659,7 @@ Every enabled output is written as its own DICOM series inside a single study:
   - Only closed planar loops with three or more points are written; open or degenerate edge chains are discarded and reported as warnings
   - Where a flat face of the mesh rests exactly on a slice plane (a cylinder cap, a step), the contour is the outline of that face; edges inside the face are ignored
   - Holes follow the voxelized image: a cut loop lying inside another loop is kept only where the solid really ends at it, judged with the voxelizer's own fill rule. The inner loop of a ring, tube or hollow shell is therefore a hole, and such ROIs use `CLOSEDPLANAR_XOR` for every contour, preserving holes regardless of loop winding. A loop buried inside solid (a part overlapping a larger part of the same mesh) is dropped, and ROIs without holes use the more widely supported `CLOSED_PLANAR`. DICOMator splits intersecting contours and uses the voxel fill rule to merge overlapping solids before encoding holes. If an intersection is ambiguous, the export reports the ROI and slice position.
+  - If overlapping surfaces on a slice still cannot be resolved after retries, that slice's contours are omitted with a warning naming its Z position; the rest of the export continues
   - An ROI with no cross-sections on any slice omits its (then empty) `ContourSequence`, as PS3.3 requires
   - Each ROI's colour is taken from the object's material diffuse colour, converted from Blender's linear storage to the 0–255 sRGB values shown in the viewport; a clinical-style palette provides fallback colours
   - References the co-exported image series (series, SOP class, and per-slice SOP instances) when Image output is enabled

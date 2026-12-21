@@ -238,11 +238,13 @@ def acquire(data, p, channels):
             images["MR"] = 45 * tissue + 190 * signal**1.5
         elif mr == "T1C":
             images["MR"] += 120 * signal * flow
-    rng = np.random.default_rng(p.bio_rng)
+    # Separate random streams: switching rings on or off must not change the noise.
     if "CT" in channels and p.study_rings:
-        images["CT"] = add_ring_artifacts(images["CT"].astype(float), rng=rng)
+        ring_rng = np.random.default_rng([p.bio_rng, 1])
+        images["CT"] = add_ring_artifacts(images["CT"].astype(float), rng=ring_rng)
     if "CT" in channels and p.study_noise:
-        images["CT"] = images["CT"] + rng.normal(0, p.study_noise, density.shape)
+        noise_rng = np.random.default_rng(p.bio_rng)
+        images["CT"] = images["CT"] + noise_rng.normal(0, p.study_noise, density.shape)
     images["CT"] = np.clip(np.rint(images["CT"]), -1024, 3071)
     images["MR"] = np.rint(images["MR"])
     active = density > 0
@@ -607,7 +609,9 @@ class DICOMATOR_OT_review_tumour(bpy.types.Operator):
                 if field.ndim != 3 or max(field.shape) > 512:
                     raise ValueError("Expected a study from Tumour Research")
                 index = round((field.shape[2] - 1) * p.bio_slice / 100)
-                values = field[:, :, index].T.astype(np.float32)
+                # Blender stores the bottom row first. Reverse the rows so that
+                # anterior is at the top, as in the linked viewer.
+                values = field[:, :, index].T[::-1].astype(np.float32)
                 high = float(field.max()) or 1.0
                 rgba = np.ones((*values.shape, 4), dtype=np.float32)
                 rgba[:, :, :3] = (values / high)[:, :, None]

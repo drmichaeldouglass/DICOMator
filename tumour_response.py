@@ -6,7 +6,7 @@ from dataclasses import replace
 import numpy as np
 
 from .tumour_growth import GrowthSettings, simulate_iter
-from .tumour_score import sample_dose, score_plan, validate_truth
+from .tumour_score import require_coverage, sample_disease_dose, score_plan, validate_truth
 from .radiosensitivity import radiosensitivity_maps
 
 
@@ -74,7 +74,8 @@ def course_iter(
             density = state["density"]
         active = density > 0
         points = truth["origin_mm"] + np.argwhere(active) * spacing
-        dose = sample_dose(ds, str(truth["frame_uid"]), points) * scale
+        dose, outside = sample_disease_dose(ds, str(truth["frame_uid"]), points)
+        dose *= scale
         maps = radiosensitivity_maps(
             state["po2_mmhg"][active],
             alpha=params["bio_alpha"],
@@ -86,6 +87,7 @@ def course_iter(
         density[active] *= np.exp(-sensitivity_scale * loss)
         if not np.isfinite(density).all():
             raise ValueError("Invalid response")
+        require_coverage(density[active], outside)
         history.append(
             dict(day=day, dose_uid=str(ds.SOPInstanceUID), scale=scale, burden_ratio=float(density.sum() / baseline))
         )
