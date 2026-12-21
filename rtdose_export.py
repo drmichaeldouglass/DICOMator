@@ -267,7 +267,9 @@ def export_rtdose_to_dicom(
     vy_mm = vy_m * 1000.0
     vz_mm = vz_m * 1000.0
 
-    bbox_min_mm = Vector(tuple(component * 1000.0 for component in bbox_components))
+    # Plain floats: a mathutils.Vector is single precision, which misplaces
+    # images by over 0.0001 mm once they are a few metres from the origin.
+    min_x_mm, min_y_mm, min_z_mm = (component * 1000.0 for component in bbox_components)
 
     # Ensure we have a float32 array in (W, H, D) order; clamp negatives.
     dose_f32 = np.clip(source_grid, 0.0, None).astype(np.float32, copy=False)
@@ -413,9 +415,9 @@ def export_rtdose_to_dicom(
         # C.7.6.2.1.1), not the grid corner.  Offset by half a voxel so the
         # dose grid aligns with the co-exported CT/RT Structure Set.
         ds.ImagePositionPatient = format_ds_sequence((
-            bbox_min_mm.x + 0.5 * vx_mm,
-            bbox_min_mm.y + 0.5 * vy_mm,
-            bbox_min_mm.z + 0.5 * vz_mm,
+            min_x_mm + 0.5 * vx_mm,
+            min_y_mm + 0.5 * vy_mm,
+            min_z_mm + 0.5 * vz_mm,
         ))
         ds.ImageOrientationPatient = format_ds_sequence((1.0, 0.0, 0.0, 0.0, 1.0, 0.0))
         ds.PixelSpacing = format_ds_sequence((vy_mm, vx_mm))

@@ -74,13 +74,8 @@ def test_presets_cannot_replace_case_or_treatment_identity():
             studio.apply_settings(SimpleNamespace(), {key: "other"})
 
 
-@pytest.mark.parametrize("mr", ["MRI_T1", "MRI_T2", "T1C", "DWI", "FLAIR"])
-def test_study_sequence_and_preview(mr):
-    shape = (10, 9, 8)
-    d = np.zeros(shape)
-    d[2:4] = 0.6
-    data = dict(density=d, tissue=np.ones(shape, bool), vascular=d, spacing_mm=2)
-    p = SimpleNamespace(
+def _acquisition_settings(mr="MRI_T1"):
+    return SimpleNamespace(
         imaging_modality=mr,
         study_noise=3,
         study_rings=True,
@@ -105,6 +100,15 @@ def test_study_sequence_and_preview(mr):
         bio_fwhm=4,
         bio_rng=4,
     )
+
+
+@pytest.mark.parametrize("mr", ["MRI_T1", "MRI_T2", "T1C", "DWI", "FLAIR"])
+def test_study_sequence_and_preview(mr):
+    shape = (10, 9, 8)
+    d = np.zeros(shape)
+    d[2:4] = 0.6
+    data = dict(density=d, tissue=np.ones(shape, bool), vascular=d, spacing_mm=2)
+    p = _acquisition_settings(mr)
     result = tools.acquire(data, p, ["CT", "MR"])
     assert set(result) == {"CT", "MR"} and data["mr_weighting"] == mr
     assert result["MR"][2, 0, 0] > result["MR"][0, 0, 0]
@@ -114,3 +118,19 @@ def test_study_sequence_and_preview(mr):
     second = tools.acquire(data, p, ["PT"])
     assert set(second) == {"PT"} and second["PT"].shape == (5, 5, 4)
     np.testing.assert_array_equal(data["pet_exclusive"], d > 0)
+
+
+def test_study_rings_do_not_change_the_noise():
+    shape = (24, 24, 3)
+    d = np.zeros(shape)
+    images = {}
+    for rings in (False, True):
+        for noise in (0, 25):
+            data = dict(density=d, tissue=np.ones(shape, bool), vascular=d, spacing_mm=2)
+            p = _acquisition_settings()
+            p.study_rings, p.study_noise = rings, noise
+            images[rings, noise] = tools.acquire(data, p, ["CT"])["CT"]
+    pattern = images[True, 25] - images[False, 25]
+    expected = images[True, 0] - images[False, 0]
+    assert expected.std() > 1
+    np.testing.assert_allclose(pattern, expected, atol=1)  # Integer HU rounding.

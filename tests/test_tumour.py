@@ -275,3 +275,67 @@ def test_course_fractionation_and_cohort():
     a, b = response.paired_cohort(cases, samples=3)["results"]
     assert a["burden_ratios"] == b["burden_ratios"]
     assert np.std(a["burden_ratios"]) > 0
+
+
+def _boxed_dose(shape, spacing, low, high, gy):
+    """Uniform dose on a grid spanning voxels ``low`` to ``high`` of a truth array."""
+    ds = dose()
+    ds.SOPInstanceUID = "1.2.3.5"
+    count = high - low + 1
+    ds.GridFrameOffsetVector = list(np.arange(count) * spacing)
+    ds.ImagePositionPatient = [low * spacing] * 3
+    ds.PixelSpacing = [spacing, spacing]
+    ds.DoseGridScaling = 1
+    ds.pixel_array = np.full((count,) * 3, float(gy))
+    return ds
+
+
+def _spreading_case(n=31):
+    import json
+    from dataclasses import asdict
+
+    settings = growth.GrowthSettings()
+    seed = np.zeros((n,) * 3)
+    seed[14:17, 14:17, 14:17] = 0.6
+    fields = growth.simulate(seed, 2, settings)
+    density = fields["density"]
+    return dict(
+        **fields,
+        **maps(fields["po2_mmhg"]),
+        origin_mm=np.zeros(3),
+        spacing_mm=2.0,
+        frame_uid="1.2.3",
+        tissue=np.ones_like(density, bool),
+        clonogen_fraction=np.ones_like(density),
+        microscopic=(density > 0) & (density < 0.05),
+        ct_mr_occult=density > 0,
+        all_occult=density < 0,
+        growth_settings=json.dumps(asdict(settings)),
+        parameters=json.dumps(dict(bio_alpha=0.3, bio_beta=0.03, bio_half=3, bio_oer=3)),
+    )
+
+
+def test_course_ignores_only_negligible_disease_outside_the_grid():
+    response = load_module("tumour_response")
+    truth = _spreading_case()
+    # The front advances one voxel per day and leaves this 20 mm margin.
+    partial = _boxed_dose(31, 2.0, 4, 26, 20)
+    full = _boxed_dose(31, 2.0, 0, 30, 20)
+    results = [response.course(truth, [(day, ds, 0.1) for day in range(10)]) for ds in (partial, full)]
+    assert results[0]["end_burden_ratio"] == pytest.approx(results[1]["end_burden_ratio"], rel=1e-6)
+    # A grid that cuts through meaningful disease is still rejected.
+    with pytest.raises(ValueError, match="misses disease"):
+        response.course(truth, [(0, _boxed_dose(31, 2.0, 14, 16, 20), 1)])
+
+
+def test_coverage_is_judged_against_surviving_burden():
+    truth, _ = _case()
+    truth["density"] = np.full((2, 2, 2), 0.1)
+    truth["density"][1] = 1e-9
+    truth["origin_mm"] = np.zeros(3)
+    ds = _boxed_dose(2, 1.0, 0, 1, 1)
+    ds.ImagePositionPatient = [-1, 0, 0]  # Covers x = -1..0, so x = 1 is outside.
+    score.score_plan(truth, ds, 1)
+    ds.pixel_array[:] = 60  # Now the unirradiated trace would dominate the survivors.
+    with pytest.raises(ValueError, match="misses disease"):
+        score.score_plan(truth, ds, 1)

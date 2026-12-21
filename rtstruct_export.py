@@ -545,12 +545,42 @@ def _triangulate_intersections(loops: list):
     return verts, triangles
 
 
+#: Interior points of a triangle (corner weights) tried in turn when a fill
+#: test is ambiguous: the centroid first, then points nearer each corner.
+_TRIANGLE_PROBE_WEIGHTS = (
+    (1 / 3, 1 / 3, 1 / 3),
+    (0.55, 0.28, 0.17),
+    (0.17, 0.55, 0.28),
+    (0.28, 0.17, 0.55),
+)
+
+
+def _triangle_is_filled(a, b, c, z_m: float, is_filled: FillTest) -> Optional[bool]:
+    """Is this triangle inside the solid? ``None`` when every probe is ambiguous.
+
+    The whole triangle lies in one region, so any interior point gives the same
+    answer. Trying another one recovers from a vertical ray that happens to
+    graze a mesh edge, as the voxelizer's sub-voxel retries do.
+    """
+    for wa, wb, wc in _TRIANGLE_PROBE_WEIGHTS:
+        inside = is_filled(
+            wa * a.x + wb * b.x + wc * c.x,
+            wa * a.y + wb * b.y + wc * c.y,
+            z_m,
+        )
+        if inside is not None:
+            return inside
+    return None
+
+
 def _resolve_slice_boundaries(loops: list, z_m: float, is_filled: Optional[FillTest]) -> list:
     """Split crossing outlines before encoding a whole ROI with XOR.
 
     Blender's constrained triangulation divides the slice into regions of
     constant membership. Keep only edges separating filled and empty regions.
     This also handles a cavity partly filled by another solid.
+
+    Raises ``ValueError`` when the filled region cannot be determined.
     """
     if len(loops) < 2 or is_filled is None:
         return loops
@@ -561,8 +591,7 @@ def _resolve_slice_boundaries(loops: list, z_m: float, is_filled: Optional[FillT
 
     boundary = set()
     for a, b, c in triangles:
-        centre = (verts[a] + verts[b] + verts[c]) / 3
-        inside = is_filled(centre.x, centre.y, z_m)
+        inside = _triangle_is_filled(verts[a], verts[b], verts[c], z_m, is_filled)
         if inside is None:
             raise ValueError(f"Ambiguous RT Structure intersection at Z={z_m * 1000:g} mm")
         if inside:
@@ -997,11 +1026,21 @@ def export_rtstruct_to_dicom_iter(
                 contours, dropped = stop.value
                 if any(len(loops) > 1 for loops in contours.values()):
                     is_filled = object_fill_test(obj, depsgraph, apply_modifiers=apply_modifiers)
-                    try:
-                        for z_m, loops in contours.items():
+                    omitted_mm: list[str] = []
+                    for z_m, loops in contours.items():
+                        try:
                             contours[z_m] = _resolve_slice_boundaries(loops, z_m, is_filled)
-                    except ValueError as exc:
-                        return {"error": f"ROI '{obj.name}': {exc}"}
+                        except ValueError:
+                            # One unresolvable slice must not discard the whole
+                            # export; a missing contour beats a wrong one.
+                            contours[z_m] = []
+                            omitted_mm.append(f"{z_m * 1000:g}")
+                    if omitted_mm:
+                        shown = ", ".join(omitted_mm[:5]) + ("..." if len(omitted_mm) > 5 else "")
+                        warnings.append(
+                            f"ROI '{obj.name}': contours omitted on {len(omitted_mm)} slice(s) where "
+                            f"overlapping surfaces could not be resolved (Z = {shown} mm)"
+                        )
                 all_contours.append(contours)
                 if dropped:
                     warnings.append(

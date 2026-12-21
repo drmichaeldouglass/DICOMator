@@ -190,7 +190,9 @@ def export_voxel_grid_to_dicom_iter(
         )
     vx_mm, vy_mm, vz_mm = vx_m * 1000.0, vy_m * 1000.0, vz_m * 1000.0
 
-    bbox_min_mm = Vector(tuple(component * 1000.0 for component in bbox_components))
+    # Plain floats: a mathutils.Vector is single precision, which misplaces
+    # images by over 0.0001 mm once they are a few metres from the origin.
+    min_x_mm, min_y_mm, min_z_mm = (component * 1000.0 for component in bbox_components)
 
     study_instance_uid = study_instance_uid or generate_uid()
     frame_of_reference_uid = frame_of_reference_uid or generate_uid()
@@ -308,10 +310,10 @@ def export_voxel_grid_to_dicom_iter(
 
             # Per DICOM PS3.3 C.7.6.2.1.1, ImagePositionPatient is the center
             # of the first transmitted voxel, not the grid corner.
-            slice_z_center_mm = bbox_min_mm.z + (index + 0.5) * vz_mm
+            slice_z_center_mm = min_z_mm + (index + 0.5) * vz_mm
             dataset.ImagePositionPatient = format_ds_sequence((
-                bbox_min_mm.x + 0.5 * vx_mm,
-                bbox_min_mm.y + 0.5 * vy_mm,
+                min_x_mm + 0.5 * vx_mm,
+                min_y_mm + 0.5 * vy_mm,
                 slice_z_center_mm,
             ))
             dataset.ImageOrientationPatient = format_ds_sequence(

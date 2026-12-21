@@ -70,6 +70,35 @@ def sample_dose(ds, frame_uid: str, points: np.ndarray, *, display=False) -> np.
     return result
 
 
+#: Largest share of the surviving burden that may lie outside the dose grid.
+OUTSIDE_BURDEN_TOLERANCE = 1e-4
+
+
+def sample_disease_dose(ds, frame_uid: str, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(dose, outside)`` for disease voxels, with zero dose off the grid.
+
+    The growth model spreads vanishingly small densities one voxel per step, so
+    some voxels may lie off a clinically adequate grid. Callers must pass their
+    surviving burden to :func:`require_coverage` before using the result.
+    """
+    dose = sample_dose(ds, frame_uid, points, display=True)
+    outside = np.isnan(dose)
+    dose[outside] = 0
+    return dose, outside
+
+
+def require_coverage(surviving: np.ndarray, outside: np.ndarray) -> None:
+    """Reject a grid whose unirradiated disease could affect the result.
+
+    Comparing with the burden left *after* irradiation matters: cells off the
+    grid all survive, so a small initial share can still dominate the outcome.
+    """
+    if outside.any() and (
+        outside.all() or surviving[outside].sum() > OUTSIDE_BURDEN_TOLERANCE * surviving.sum()
+    ):
+        raise ValueError("Dose grid misses disease. Extend grid coverage")
+
+
 def validate_truth(truth):
     """Validate stored fields before using any of them as indices or weights."""
     d = np.asarray(truth["density"])
@@ -148,7 +177,7 @@ def score_plan(truth, ds, fractions: int) -> dict:
     if not weights.size:
         raise ValueError("No disease to score")
     points = truth["origin_mm"] + np.argwhere(active) * truth["spacing_mm"]
-    dose = sample_dose(ds, str(truth["frame_uid"]), points)
+    dose, outside = sample_disease_dose(ds, str(truth["frame_uid"]), points)
     survival = np.exp(-truth["alpha_per_gy"][active] * dose - truth["beta_per_gy2"][active] * dose**2 / fractions)
     if not np.isfinite(survival).all() or np.any((survival < 0) | (survival > 1)):
         raise ValueError("Invalid surviving fraction")
@@ -163,6 +192,7 @@ def score_plan(truth, ds, fractions: int) -> dict:
             report["groups"][group] = None
             continue
         w = weights[use]
+        require_coverage(w * survival[use], outside[use])
         report["groups"][group] = {
             "initial_share": float(w.sum() / weights.sum()),
             "mean_gy": float(np.average(dose[use], weights=w)),
