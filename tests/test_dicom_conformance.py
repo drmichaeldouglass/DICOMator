@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import glob
 import os
+from datetime import datetime
 
 import numpy as np
 import pytest
@@ -216,8 +217,7 @@ def test_rtstruct_ds_values_are_conformant(tmp_path):
         frame_of_reference_uid="1.2.4",
         series_instance_uid="1.2.5",
         sop_instance_uid="1.2.6",
-        date_str="20260101",
-        time_str="120000.000000",
+        study_datetime=datetime(2026, 1, 1, 12),
         bbox_min_z_m=float(BBOX_MIN.z),
         vz_m=vz_m,
     )

@@ -601,7 +601,6 @@ MAX_ESTIMATED_MEMORY_BYTES = 2 * 1024**3
 
 
 DRR_RAYS_PER_CHUNK = 4096
-DRR_SAMPLE_BLOCK = 256
 
 
 def estimate_peak_memory_bytes(
@@ -656,11 +655,10 @@ def estimate_peak_memory_bytes(
     if export_drr and detector_size is not None:
         width, height = detector_size
         rows = max(1, min(height, DRR_RAYS_PER_CHUNK // width))
-        # tracemalloc: 68.7 MB at 4096 rays x 256 samples (including
-        # a 32x32x520 volume), 46.8 MB for a 1920x1080 detector on 32^3.
-        # Include previous-block arrays still live during reassignment,
-        # per-ray geometry, and full detector percentile/normalization copies.
-        image_peak += width * rows * (72 * DRR_SAMPLE_BLOCK + 256)
+        # tracemalloc: 51.6 MB for a 1920x1080 detector on 32^3, i.e. about
+        # 420 B per ray in the chunk being traced, on top of the full-detector
+        # percentile/normalization copies.
+        image_peak += width * rows * 512
         image_peak += width * height * 24
     return max(image_peak, total * max(dose_bytes, 2))
 

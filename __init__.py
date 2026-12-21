@@ -51,6 +51,7 @@ from .artifacts import (
     apply_partial_volume_effect,
 )
 from .constants import DICOM_OBJECT_TYPE_ITEMS, MATERIAL_ITEMS, MAX_HU_VALUE, MIN_HU_VALUE, ROI_TYPE_ITEMS
+from .dicom_common import StudyDetails
 from .dicom_export import export_projection_to_dicom, export_voxel_grid_to_dicom
 from .drr import generate_drr_from_hu_volume, resolve_drr_detector_size
 from .studio import DICOMATOR_OT_studio
@@ -206,6 +207,7 @@ def unregister() -> None:  # pragma: no cover - Blender registration
 
 
 __all__ = [
+    "StudyDetails",
     "add_bias_field_shading",
     "add_gaussian_noise",
     "add_gibbs_ringing",

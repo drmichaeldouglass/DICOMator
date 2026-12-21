@@ -1,6 +1,8 @@
 """Tests for the Blender-free RT Structure Set dataset builder."""
 from __future__ import annotations
 
+from datetime import datetime
+
 import numpy as np
 import pytest
 
@@ -49,8 +51,7 @@ def _build(roi_defs=None, **overrides):
         frame_of_reference_uid=generate_uid(),
         series_instance_uid=generate_uid(),
         sop_instance_uid=generate_uid(),
-        date_str="20260708",
-        time_str="120000.000000",
+        study_datetime=datetime(2026, 7, 8, 12),
         series_description="Structures from a long series description",
         bbox_min_z_m=BBOX_MIN_Z_M,
         vz_m=VZ_M,
@@ -437,3 +438,12 @@ def test_unresolvable_slice_is_omitted_with_a_warning(tmp_path, monkeypatch):
     assert any("omitted on 1 slice" in message for message in result["warnings"])
     ds = pydicom.dcmread(tmp_path / "RTStruct.dcm")
     assert len(ds.ROIContourSequence[0].ContourSequence) == 2
+    # The gap is recorded in the file, with the plane it affects.
+    description = ds.StructureSetROISequence[0].ROIDescription
+    assert description.startswith("INCOMPLETE")
+    assert f"{_z_for_slice(0) * 1000:g}" in description
+
+
+def test_complete_roi_has_no_description():
+    ds, _, _ = _build()
+    assert all("ROIDescription" not in roi for roi in ds.StructureSetROISequence)

@@ -200,7 +200,9 @@ def compare(a, b, frame):
     ]:
         left, right = a.get("course", {}), b.get("course", {})
         if field in left and field in right:
-            if field == "followup_burden_ratio" and left["followup_days"] != right["followup_days"]:
+            if field == "followup_burden_ratio" and (
+                left["followup_days"] != right["followup_days"] or left["clonogens_mm3"] != right["clonogens_mm3"]
+            ):
                 continue
             if field == "poisson_tcp" and left["clonogens_mm3"] != right["clonogens_mm3"]:
                 continue

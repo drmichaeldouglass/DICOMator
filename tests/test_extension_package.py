@@ -23,6 +23,7 @@ PACKAGED_ENTRIES = frozenset({
     "artifacts.py",
     "blender_manifest.toml",
     "constants.py",
+    "dicom_common.py",
     "dicom_export.py",
     "drr.py",
     "tumour_growth.py",

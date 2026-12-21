@@ -430,7 +430,7 @@ Selecting another truth archive clears treatment inputs. Selecting another dose 
 
 The static score averages exp(−αD − βD²/n) with pre-treatment density weights for n identical fractions. `residual_relative_to_total` uses the whole initial burden as denominator. Older truth archives support static scoring. For new studies, **Simulate treatment course** optionally splits the plan equally, applies each exposure and evolves invasion, repopulation, vessel state and oxygen between fractions. Zero-day spacing freezes biology between exposures. Complete repair between exposures is assumed. The course applies the same coverage check to the total burden at each exposure. The output includes a JSON history and separate end-of-treatment and follow-up density arrays on the truth grid.
 
-The optional Poisson TCP is exp(−expected survivors), using the supplied peak clonogens/mm³, voxel volume, fixed relative clonogenicity and final viable density. Zero disables TCP. Follow-up records the first whole day that burden returns to baseline, or null if unobserved. This is a model threshold crossing. No clinical recurrence or overall survival inference is supported.
+The optional Poisson TCP is exp(−expected survivors), using the supplied peak clonogens/mm³, voxel volume, fixed relative clonogenicity and final viable density. Zero disables TCP. During treatment, burden and TCP are expected values. With clonogens/mm³ above zero, follow-up instead regrows one random draw of whole surviving cells, Poisson distributed in each voxel, so the chance that nothing regrows equals the TCP. The draw uses the noise seed and the report stores it with the survivor count. Repeat with other seeds to sample outcomes, because one follow-up is a single simulated tumour. At zero there is no cell count to draw from and arbitrarily small densities can regrow. Follow-up records the first whole day that burden returns to baseline, or null if unobserved. This is a model threshold crossing. No clinical recurrence or overall survival inference is supported.
 
 For variable exposures use `tumour_response.course(truth, [(day, plan_dataset, multiplier), ...])` with ascending integer days and a positive multiplier per exposure. For batch comparisons, create a JSON manifest like the following. Paths resolve relative to the manifest. Use a separate truth archive and matching exported plans per phantom.
 
@@ -456,7 +456,7 @@ response = importlib.import_module(package + ".tumour_response")
 response.compare_exports("/research/cases.json", "/research/new-report.json")
 ```
 
-This synchronous batch function uses the same nonnegative, normally sampled growth and LQ exponent multipliers for each plan in a case. The first plan is the reference. The output gives raw burden ratios, percentiles and paired differences relative to that reference. They describe the specified uncertainty scenarios. Validate local import, spatial registration, activity scaling and dose round-trips in a separate research database before running a cohort. Independent biological data and held-out outcomes would be required for predictive validation.
+This synchronous batch function uses the same nonnegative, normally sampled growth and LQ exponent multipliers for each plan in a case. The first plan is the reference. The output gives raw burden ratios, percentiles and paired differences relative to that reference. They describe the specified uncertainty scenarios. Add `"clonogens_mm3"` to the manifest to regrow whole surviving cells as above, with a separate draw per sample. Validate local import, spatial registration, activity scaling and dose round-trips in a separate research database before running a cohort. Independent biological data and held-out outcomes would be required for predictive validation.
 
 ## Examples
 
@@ -612,7 +612,7 @@ The data can be imported into a treatment planning system for research, teaching
 
 ## Blender compatibility
 
-- Targets the Blender 5.1 Python 3.13 runtime (VFX Platform 2026); CI additionally smoke-tests registration on the current stable series.
+- Targets the Blender 5.1 Python 3.13 runtime (VFX Platform 2026); CI additionally smoke-tests the add-on on Blender 5.2 and 5.3.
 - The add-on has **no OpenVDB dependency**. Voxelization is performed with Blender mesh evaluation, `mathutils.bvhtree.BVHTree`, and NumPy arrays.
 - NumPy 2.x compatibility is maintained by using `np.asarray(...)` rather than `np.array(..., copy=False)` throughout.
 - Extension packaging advertises only the vendored `pydicom 3.0.2` (`py3-none-any`) wheel, which requires Python 3.10+ and is compatible with NumPy 2.x and Python 3.13.
@@ -659,7 +659,7 @@ Every enabled output is written as its own DICOM series inside a single study:
   - Only closed planar loops with three or more points are written; open or degenerate edge chains are discarded and reported as warnings
   - Where a flat face of the mesh rests exactly on a slice plane (a cylinder cap, a step), the contour is the outline of that face; edges inside the face are ignored
   - Holes follow the voxelized image: a cut loop lying inside another loop is kept only where the solid really ends at it, judged with the voxelizer's own fill rule. The inner loop of a ring, tube or hollow shell is therefore a hole, and such ROIs use `CLOSEDPLANAR_XOR` for every contour, preserving holes regardless of loop winding. A loop buried inside solid (a part overlapping a larger part of the same mesh) is dropped, and ROIs without holes use the more widely supported `CLOSED_PLANAR`. DICOMator splits intersecting contours and uses the voxel fill rule to merge overlapping solids before encoding holes. If an intersection is ambiguous, the export reports the ROI and slice position.
-  - If overlapping surfaces on a slice still cannot be resolved after retries, that slice's contours are omitted with a warning naming its Z position; the rest of the export continues
+  - If overlapping surfaces on a slice still cannot be resolved after retries, that slice's contours are omitted with a warning naming its Z position; the rest of the export continues. The ROI Description (3006,0028) then starts with `INCOMPLETE` and lists the affected Z positions, so the gap is also visible to whoever receives the file
   - An ROI with no cross-sections on any slice omits its (then empty) `ContourSequence`, as PS3.3 requires
   - Each ROI's colour is taken from the object's material diffuse colour, converted from Blender's linear storage to the 0–255 sRGB values shown in the viewport; a clinical-style palette provides fallback colours
   - References the co-exported image series (series, SOP class, and per-slice SOP instances) when Image output is enabled
@@ -684,7 +684,7 @@ Every enabled output is written as its own DICOM series inside a single study:
 - Guardrails abort exports of extremely large grids with an error:
   - Per-dimension limit: 2,000 voxels
   - Total voxels limit: 100,000,000
-  - Conservative estimated peak array memory limit: 2 GiB, including RT Dose, DRR detector and ray sampling buffers, artifact, and FFT temporaries
+  - Conservative estimated peak array memory limit: 2 GiB, including RT Dose, DRR detector and ray tracing buffers, artifact, and FFT temporaries
   - Enable **Allow Oversized Grids** in the Export panel to bypass the limits at your own risk (oversized exports may be very slow or run out of memory)
 - Tips:
   - Increase voxel spacing (mm) to reduce memory/time requirements
@@ -699,7 +699,7 @@ Every enabled output is written as its own DICOM series inside a single study:
 - Voxelization is axis-aligned and uses +Z column fills; only mesh geometry is sampled (materials/textures are ignored, apart from the RT Structure display colour).
 - Deterministic sub-voxel retry rays reduce edge/vertex grazing failures, but complex coincident surfaces may still require mesh repair.
 - DRR generation projects the voxelized volume rather than the original triangle mesh, so image sharpness depends on the chosen voxel spacing.
-- DRR rays take one nearest-voxel sample per voxel-sized step. Thick objects integrate accurately, but a structure only one or two voxels thick can be over- or under-counted by a whole step depending on the viewing angle; use a finer voxel size when thin plates or shells matter.
+- DRR rays use the exact path length through every voxel they cross, so attenuation is exact for the voxel grid at any viewing angle. A structure thinner than a voxel is still represented as whole voxels; use a finer voxel size when thin plates or shells matter.
 - An orthographic DRR camera images everything along its viewing axis, including geometry behind the camera position (a parallel beam has no source point). A perspective camera images only what lies in front of it.
 - Modifier/armature evaluation is optional but increases memory/time usage; complex rigs may still require baking.
 - Output orientation is fixed to axial slices aligned with Blender world axes, with one Blender unit required to equal one metre.
@@ -743,6 +743,7 @@ Every enabled output is written as its own DICOM series inside a single study:
 | `operators.py` | Modal export operator and the staged export pipeline |
 | `voxelization.py` | BVH ray-cast voxelization and selection bounds helpers |
 | `artifacts.py` | Synthetic CT/MR artifact generators |
+| `dicom_common.py` | Patient, study and series details shared by every DICOM writer |
 | `dicom_export.py` | CT/MR/PT slice and DRR secondary-capture writers |
 | `tumour_growth.py`, `radiosensitivity.py`, `tumour_imaging.py` | Synthetic biology and observations |
 | `tumour_tools.py`, `tumour_score.py`, `tumour_response.py` | Research operators, dose sampling and paired course comparisons |

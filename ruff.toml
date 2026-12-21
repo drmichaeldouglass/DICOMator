@@ -1,6 +1,6 @@
 # Minimal lint gate: syntax errors and pyflakes findings only, so lint stays a
 # correctness check rather than a style-churn generator.
-target-version = "py311"
+target-version = "py313"
 line-length = 120
 exclude = ["wheels"]
 

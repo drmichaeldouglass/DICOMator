@@ -485,6 +485,10 @@ class DICOMATOR_PG_properties(bpy.types.PropertyGroup):
     )
     bio_clonogens: bpy.props.FloatProperty(
         name="Peak clonogens/mm³ (0 disables TCP)",
+        description=(
+            "Clonogenic cells per mm³ at full density. Above zero, reports TCP and regrows only whole "
+            "surviving cells, drawn at random using the PET noise seed. Zero lets any trace density regrow"
+        ),
         default=0.0,
         min=0,
         max=10000000,

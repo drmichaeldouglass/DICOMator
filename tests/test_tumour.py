@@ -264,7 +264,8 @@ def test_course_fractionation_and_cohort():
     result = response.course(truth, [(0, ds, 0.5), (1, ds, 0.5)], followup=2, clonogens_mm3=10, return_fields=True)
     sf = static["all"]["surviving_fraction"]
     assert result["end_burden_ratio"] == pytest.approx(sf)
-    assert result["followup_burden_ratio"] == pytest.approx(sf)
+    # The untreated case holds eight clonogens. Regrowth starts from whole cells only.
+    assert result["followup_burden_ratio"] == pytest.approx(result["regrowth_survivors"] / 8)
     assert result["poisson_tcp"] == pytest.approx(np.exp(-8 * sf))
     assert result["return_to_baseline_day"] is None
     assert np.allclose(result["end_density"], 0.1 * sf)
@@ -339,3 +340,37 @@ def test_coverage_is_judged_against_surviving_burden():
     ds.pixel_array[:] = 60  # Now the unirradiated trace would dominate the survivors.
     with pytest.raises(ValueError, match="misses disease"):
         score.score_plan(truth, ds, 1)
+
+
+def test_regrowth_starts_from_whole_surviving_cells():
+    """The chance that nothing regrows must equal the reported Poisson TCP."""
+    response = load_module("tumour_response")
+    truth, ds = _case()
+    plan = [(0, ds, 1.0)]
+
+    def follow(seed, clonogens=10):
+        return response.course(truth, plan, followup=1, clonogens_mm3=clonogens, seed=seed)
+
+    results = [follow(seed) for seed in range(400)]
+    tcp = results[0]["poisson_tcp"]
+    assert 0.2 < tcp < 0.9
+    cured = [r["followup_burden_ratio"] == 0 for r in results]
+    assert np.mean(cured) == pytest.approx(tcp, abs=0.08)
+    survivors = [r["regrowth_survivors"] for r in results]
+    assert np.mean(survivors) == pytest.approx(results[0]["expected_survivors"], rel=0.2)
+    assert follow(3) == results[3]
+    # The expected burden during treatment does not depend on the draw.
+    assert len({r["end_burden_ratio"] for r in results}) == 1
+    # Without a clonogen density there are no whole cells to count.
+    continuous = follow(0, clonogens=0)
+    assert "regrowth_survivors" not in continuous
+    assert continuous["followup_burden_ratio"] == pytest.approx(continuous["end_burden_ratio"])
+
+
+def test_sterilised_tumour_never_regrows():
+    response = load_module("tumour_response")
+    truth = _spreading_case()
+    plan = [(0, _boxed_dose(31, 2.0, 0, 30, 60), 1)]
+    sterile = response.course(truth, plan, followup=5, clonogens_mm3=1000, return_fields=True)
+    assert sterile["regrowth_survivors"] == 0 and not sterile["followup_density"].any()
+    assert response.course(truth, plan, followup=5)["followup_burden_ratio"] > 0

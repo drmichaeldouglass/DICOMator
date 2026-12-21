@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import math
 import os
-from datetime import datetime
 from typing import Generator, Optional, Sequence
 
 import bmesh
@@ -45,12 +44,18 @@ from . import constants as shared_constants
 from .voxelization import FillTest, object_fill_test
 from .constants import (
     RTSTRUCT_SOP_CLASS,
-    apply_synthetic_metadata,
-    normalize_dicom_date,
     resolve_positive_voxel_size,
+    truncate_dicom_text,
     truncate_lo,
-    truncate_pn,
     truncate_sh,
+)
+from .dicom_common import (
+    StudyDetails,
+    new_dicom_dataset,
+    resolve_study_details,
+    write_patient_and_study,
+    write_series,
+    write_virtual_equipment,
 )
 
 #: Distance tolerance (metres) passed to ``bmesh.ops.bisect_plane``. Vertices
@@ -653,18 +658,9 @@ def _keep_boundary_loops(
 def build_rtstruct_dataset(
     roi_defs: Sequence[RoiDefinition],
     *,
-    study_instance_uid: str,
-    frame_of_reference_uid: str,
     series_instance_uid: str,
     sop_instance_uid: str,
-    date_str: str,
-    time_str: str,
-    patient_name: str = "Anonymous",
-    patient_id: str = "12345678",
-    patient_sex: str = "M",
-    patient_birth_date: str = "",
-    study_id: str = "1",
-    accession_number: str = "1",
+    study: Optional[StudyDetails] = None,
     series_description: str = "RT Structure Set from DICOMator",
     series_number: int = 1,
     bbox_min_z_m: float = 0.0,
@@ -673,6 +669,8 @@ def build_rtstruct_dataset(
     referenced_ct_sop_class_uid: Optional[str] = None,
     referenced_ct_sop_instance_uids: Optional[Sequence[str]] = None,
     derivation_description: Optional[str] = None,
+    roi_descriptions: Sequence[str] = (),
+    **study_fields,
 ):
     """Build an RT Structure Set ``FileDataset`` from plain contour data.
 
@@ -680,59 +678,36 @@ def build_rtstruct_dataset(
     definitions already extracted from mesh objects and assembles the pydicom
     dataset, so it can be exercised (and unit-tested) without ``bpy``.
     The caller is responsible for saving the returned dataset.
+
+    ``roi_descriptions`` optionally gives one note per ROI, stored as its ROI
+    Description. Fields of ``study`` may also be given as keyword arguments.
     """
     if not shared_constants.ensure_pydicom_available():
         raise RuntimeError("pydicom not available")
 
-    pydicom = shared_constants.pydicom
+    study = resolve_study_details(study, study_fields)
     Dataset = shared_constants.Dataset
-    FileDataset = shared_constants.FileDataset
 
-    file_meta = Dataset()
-    file_meta.MediaStorageSOPClassUID = RTSTRUCT_SOP_CLASS
-    file_meta.MediaStorageSOPInstanceUID = sop_instance_uid
-    file_meta.ImplementationClassUID = pydicom.uid.PYDICOM_IMPLEMENTATION_UID
-    # Implicit VR: explicit VR gives DS elements a 2-byte length field, so a
-    # single contour loop with more than ~2,300 points (a finely tessellated
-    # body outline) would overflow 64 KB and be re-encoded as UN, which RT
-    # readers cannot interpret as ContourData.
-    file_meta.TransferSyntaxUID = pydicom.uid.ImplicitVRLittleEndian
-
-    ds = FileDataset(None, {}, file_meta=file_meta, preamble=b"\0" * 128)
-
-    # --- SOP common ---
-    ds.SOPClassUID = RTSTRUCT_SOP_CLASS
-    ds.SOPInstanceUID = sop_instance_uid
-    apply_synthetic_metadata(
-        ds,
-        derivation_description
-        or "Synthetic RT Structure Set contoured from Blender geometry",
+    ds = new_dicom_dataset(
+        RTSTRUCT_SOP_CLASS,
+        sop_instance_uid,
+        derivation_description or "Synthetic RT Structure Set contoured from Blender geometry",
+        # Implicit VR: explicit VR gives DS elements a 2-byte length field, so
+        # a single contour loop with more than ~2,300 points (a finely
+        # tessellated body outline) would overflow 64 KB and be re-encoded as
+        # UN, which RT readers cannot interpret as ContourData.
+        implicit_vr=True,
     )
-
-    # --- Patient module ---
-    ds.PatientName = truncate_pn(patient_name, "Anonymous")
-    ds.PatientID = truncate_lo(patient_id, "12345678")
-    ds.PatientBirthDate = normalize_dicom_date(patient_birth_date)
-    ds.PatientSex = patient_sex
-
-    # --- General study ---
-    ds.StudyInstanceUID = study_instance_uid
-    ds.StudyDate = date_str
-    ds.StudyTime = time_str
-    ds.StudyID = truncate_sh(study_id, "1")
-    ds.AccessionNumber = truncate_sh(accession_number, "1")
-    ds.ReferringPhysicianName = ""
-
-    # --- RT series ---
-    ds.Modality = "RTSTRUCT"
-    ds.SeriesInstanceUID = series_instance_uid
-    ds.SeriesNumber = int(series_number)
-    ds.SeriesDescription = truncate_lo(series_description, "RT Structure Set from DICOMator")
-    ds.SeriesDate = date_str
-    ds.SeriesTime = time_str
-    ds.Manufacturer = "DICOMator"
-    ds.InstitutionName = "Virtual Hospital"
-    ds.StationName = "Blender"
+    write_patient_and_study(ds, study)
+    write_series(
+        ds,
+        study,
+        modality="RTSTRUCT",
+        series_instance_uid=series_instance_uid,
+        series_number=series_number,
+        description=truncate_lo(series_description, "RT Structure Set from DICOMator"),
+    )
+    write_virtual_equipment(ds)
     ds.OperatorsName = ""
 
     # --- Structure Set Identification ---
@@ -740,8 +715,8 @@ def build_rtstruct_dataset(
     # non-conformant and trigger pydicom warnings.
     ds.StructureSetLabel = truncate_sh(series_description, "DICOMator")
     ds.StructureSetName = truncate_lo(series_description, "DICOMator")
-    ds.StructureSetDate = date_str
-    ds.StructureSetTime = time_str
+    ds.StructureSetDate = study.date_str
+    ds.StructureSetTime = study.time_str
 
     # --- Approval ---
     # The Approval module is mandatory in the RT Structure Set IOD (PS3.3
@@ -751,7 +726,7 @@ def build_rtstruct_dataset(
 
     # --- Referenced Frame of Reference Sequence ---
     ref_for_seq = Dataset()
-    ref_for_seq.FrameOfReferenceUID = frame_of_reference_uid
+    ref_for_seq.FrameOfReferenceUID = study.frame_of_reference_uid
 
     # Reference the co-exported CT series (if provided) so downstream TPS
     # tools can trace the structure set back to the images it was drawn
@@ -765,7 +740,7 @@ def build_rtstruct_dataset(
     ):
         rt_ref_study = Dataset()
         rt_ref_study.ReferencedSOPClassUID = "1.2.840.10008.3.1.2.3.2"  # RT Study
-        rt_ref_study.ReferencedSOPInstanceUID = study_instance_uid
+        rt_ref_study.ReferencedSOPInstanceUID = study.study_instance_uid
 
         rt_ref_series = Dataset()
         rt_ref_series.SeriesInstanceUID = referenced_ct_series_instance_uid
@@ -785,11 +760,14 @@ def build_rtstruct_dataset(
     for roi_number, (roi_name, _colour, _roi_type, _contours) in enumerate(roi_defs, start=1):
         roi_item = Dataset()
         roi_item.ROINumber = roi_number
-        roi_item.ReferencedFrameOfReferenceUID = frame_of_reference_uid
+        roi_item.ReferencedFrameOfReferenceUID = study.frame_of_reference_uid
         # ROIName has VR LO (max 64 encoded bytes).
         roi_item.ROIName = truncate_lo(roi_name, f"ROI {roi_number}")
         # Contours are computed by bisecting the mesh, not drawn by a person.
         roi_item.ROIGenerationAlgorithm = "AUTOMATIC"
+        if roi_number <= len(roi_descriptions) and roi_descriptions[roi_number - 1]:
+            # ROIDescription has VR ST (max 1024 characters).
+            roi_item.ROIDescription = truncate_dicom_text(roi_descriptions[roi_number - 1], 1024)
         roi_sequence.append(roi_item)
     ds.StructureSetROISequence = roi_sequence
 
@@ -913,17 +891,9 @@ def export_rtstruct_to_dicom_iter(
     output_dir: str,
     depsgraph: bpy.types.Depsgraph,
     *,
-    patient_name: str = "Anonymous",
-    patient_id: str = "12345678",
-    patient_sex: str = "M",
-    patient_birth_date: str = "",
+    study: Optional[StudyDetails] = None,
     series_description: str = "RT Structure Set from DICOMator",
-    study_id: str = "1",
-    accession_number: str = "1",
-    study_datetime: Optional[datetime] = None,
     apply_modifiers: bool = True,
-    study_instance_uid: Optional[str] = None,
-    frame_of_reference_uid: Optional[str] = None,
     series_instance_uid: Optional[str] = None,
     series_number: int = 1,
     phase_index: Optional[int] = None,
@@ -931,6 +901,7 @@ def export_rtstruct_to_dicom_iter(
     referenced_ct_sop_class_uid: Optional[str] = None,
     referenced_ct_sop_instance_uids: Optional[Sequence[str]] = None,
     derivation_description: Optional[str] = None,
+    **study_fields,
 ) -> Generator[tuple[int, int], None, dict[str, str]]:
     """Write an RT Structure Set DICOM file for the supplied mesh objects.
 
@@ -957,17 +928,18 @@ def export_rtstruct_to_dicom_iter(
         Absolute path to the output directory.
     depsgraph:
         Evaluated dependency graph from the current Blender context.
-    patient_name, patient_id, patient_sex, patient_birth_date:
-        Standard DICOM Patient module attributes. Patient Position is
-        deliberately absent: an RT Structure Set uses the RT Series module
-        (PS3.3 C.8.8.1), which has no Patient Position attribute.
+    study:
+        Patient, study and frame of reference to share with the co-exported
+        volumes. Its fields may also be given as keyword arguments. Patient
+        Position is not written: an RT Structure Set uses the RT Series
+        module (PS3.3 C.8.8.1), which has no such attribute.
     series_description:
         Human-readable label placed in ``SeriesDescription`` /
         ``StructureSetLabel``.
     apply_modifiers:
         Whether to evaluate modifier stacks when extracting mesh geometry.
-    study_instance_uid, frame_of_reference_uid, series_instance_uid:
-        Pre-generated UIDs shared with the co-exported volumes.
+    series_instance_uid:
+        Series UID. A new one is generated if *None*.
     series_number:
         DICOM series number for the RT Structure Set object.
     phase_index:
@@ -981,6 +953,7 @@ def export_rtstruct_to_dicom_iter(
     if not shared_constants.ensure_pydicom_available():
         return {"error": "pydicom not available"}
 
+    study = resolve_study_details(study, study_fields)
     generate_uid = shared_constants.generate_uid
 
     try:
@@ -1000,12 +973,6 @@ def export_rtstruct_to_dicom_iter(
         bbox_min_z_m + (i + 0.5) * vz_m for i in range(resolved_slices)
     ]
 
-    now = study_datetime or datetime.now()
-    date_str = now.strftime("%Y%m%d")
-    time_str = now.strftime("%H%M%S.%f")
-
-    study_instance_uid = study_instance_uid or generate_uid()
-    frame_of_reference_uid = frame_of_reference_uid or generate_uid()
     series_instance_uid = series_instance_uid or generate_uid()
     sop_instance_uid = generate_uid()
 
@@ -1013,6 +980,7 @@ def export_rtstruct_to_dicom_iter(
     # that bmesh operations are completed while we still hold references.
     all_contours: list[dict[float, list[list[tuple[float, float, float]]]]] = []
     warnings: list[str] = []
+    roi_descriptions: list[str] = []
     total_planes = max(1, len(objects) * len(z_positions_m))
     planes_done = 0
     for obj in objects:
@@ -1024,6 +992,7 @@ def export_rtstruct_to_dicom_iter(
                 next(subtask)
             except StopIteration as stop:
                 contours, dropped = stop.value
+                roi_description = ""
                 if any(len(loops) > 1 for loops in contours.values()):
                     is_filled = object_fill_test(obj, depsgraph, apply_modifiers=apply_modifiers)
                     omitted_mm: list[str] = []
@@ -1041,7 +1010,14 @@ def export_rtstruct_to_dicom_iter(
                             f"ROI '{obj.name}': contours omitted on {len(omitted_mm)} slice(s) where "
                             f"overlapping surfaces could not be resolved (Z = {shown} mm)"
                         )
+                        # Recorded in the file too: whoever receives it never
+                        # sees Blender's warnings.
+                        roi_description = (
+                            f"INCOMPLETE: contours omitted on {len(omitted_mm)} slice(s) where overlapping "
+                            f"surfaces could not be resolved. Z (mm): {', '.join(omitted_mm)}"
+                        )
                 all_contours.append(contours)
+                roi_descriptions.append(roi_description)
                 if dropped:
                     warnings.append(
                         f"{dropped} open/ambiguous cut edge(s) discarded while "
@@ -1066,18 +1042,9 @@ def export_rtstruct_to_dicom_iter(
     try:
         ds = build_rtstruct_dataset(
             roi_defs,
-            study_instance_uid=study_instance_uid,
-            frame_of_reference_uid=frame_of_reference_uid,
+            study=study,
             series_instance_uid=series_instance_uid,
             sop_instance_uid=sop_instance_uid,
-            date_str=date_str,
-            time_str=time_str,
-            patient_name=patient_name,
-            patient_id=patient_id,
-            patient_sex=patient_sex,
-            patient_birth_date=patient_birth_date,
-            study_id=study_id,
-            accession_number=accession_number,
             series_description=series_description,
             series_number=series_number,
             bbox_min_z_m=bbox_min_z_m,
@@ -1086,6 +1053,7 @@ def export_rtstruct_to_dicom_iter(
             referenced_ct_sop_class_uid=referenced_ct_sop_class_uid,
             referenced_ct_sop_instance_uids=referenced_ct_sop_instance_uids,
             derivation_description=derivation_description,
+            roi_descriptions=roi_descriptions,
         )
 
         if phase_index is not None:
