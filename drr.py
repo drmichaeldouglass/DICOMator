@@ -9,7 +9,7 @@ import numpy as np
 from mathutils import Vector
 
 from .constants import (
-    DRR_RAYS_PER_CHUNK, DRR_SAMPLE_BLOCK, estimate_peak_memory_bytes_for_props,
+    DRR_RAYS_PER_CHUNK, estimate_peak_memory_bytes_for_props,
     resolve_export_outputs, resolve_positive_voxel_size, validate_dicom_pixel_size, validate_numeric_array,
 )
 from .utils import get_float_prop
@@ -95,9 +95,74 @@ def _ray_box_intersections(
         & np.any(~parallel, axis=1)
         & (exit_ > np.maximum(entry, 0.0))
     )
-    entry = np.where(valid, np.maximum(entry, 0.0), 0.0).astype(np.float32, copy=False)
-    exit_ = np.where(valid, exit_, 0.0).astype(np.float32, copy=False)
+    entry = np.where(valid, np.maximum(entry, 0.0), 0.0)
+    exit_ = np.where(valid, exit_, 0.0)
     return entry, exit_, valid
+
+
+def _exact_line_integrals(
+    attenuation: np.ndarray,
+    origins: np.ndarray,
+    directions: np.ndarray,
+    entry: np.ndarray,
+    exit_: np.ndarray,
+    bounds_min: np.ndarray,
+    voxel_size: np.ndarray,
+) -> np.ndarray:
+    """Return ``sum(mu * length)`` over every voxel each ray crosses.
+
+    Exact radiological path (Siddon, Med. Phys. 12, 252, 1985), found by
+    stepping each ray from one voxel face to the next (Amanatides and Woo,
+    1987). ``directions`` are unit vectors, so ray parameters are in metres.
+    Rays advance together, one voxel per pass, and leave the batch once done.
+    """
+    shape = np.array(attenuation.shape)
+    flat = attenuation.ravel()
+    strides = np.array((shape[1] * shape[2], shape[2], 1))
+    integrals = np.zeros(len(origins), dtype=np.float64)
+
+    # Starting voxel. Clipping absorbs rounding on the outer faces.
+    relative = (origins + directions * entry[:, None] - bounds_min) / voxel_size
+    index = np.clip(np.floor(relative).astype(np.int64), 0, shape - 1)
+    voxel = index @ strides
+
+    # Ray parameter of the next face along each axis, and the gap between
+    # faces. A ray parallel to an axis never reaches a face on it.
+    moving = directions != 0.0
+    safe = np.where(moving, directions, 1.0)
+    next_face = np.where(
+        moving, (bounds_min + (index + (directions > 0.0)) * voxel_size - origins) / safe, np.inf
+    ).ravel()
+    face_gap = np.where(moving, voxel_size / np.abs(safe), np.inf).ravel()
+    voxel_step = (np.sign(directions).astype(np.int64) * strides).ravel()
+
+    ray = np.arange(len(origins))
+    position = entry.astype(np.float64)
+    end = exit_.astype(np.float64)
+    row = 3 * ray
+    # A ray crosses at most this many faces. The bound only guards against an
+    # endless loop, since each pass moves every ray to its next face.
+    for step in range(int(shape.sum()) + 3):
+        if step % 8 == 0:
+            going = position < end
+            if not going.all():
+                keep = np.flatnonzero(going)
+                if not keep.size:
+                    break
+                ray, position, end, voxel = ray[keep], position[keep], end[keep], voxel[keep]
+                next_face = next_face.reshape(-1, 3)[keep].ravel()
+                face_gap = face_gap.reshape(-1, 3)[keep].ravel()
+                voxel_step = voxel_step.reshape(-1, 3)[keep].ravel()
+                row = 3 * np.arange(len(keep))
+        axis = row + np.argmin(next_face.reshape(-1, 3), axis=1)
+        face = next_face[axis]
+        length = np.maximum(np.minimum(face, end) - position, 0.0)
+        # A finished ray may point outside the grid, where its length is zero.
+        integrals[ray] += flat.take(voxel, mode="clip") * length
+        position = np.maximum(position, face)
+        voxel += voxel_step[axis]
+        next_face[axis] += face_gap[axis]
+    return integrals
 
 
 #: Line integral ``L = sum(mu * dl)`` (dimensionless) mapped to the top of the
@@ -225,15 +290,9 @@ def generate_drr_from_hu_volume_iter(
 
     detector_width, detector_height = resolve_drr_detector_size(scene, resolution_scale=resolution_scale)
     validate_dicom_pixel_size(detector_width, detector_height, bytes_per_pixel=2)
-    bounds_min = np.array((float(origin.x), float(origin.y), float(origin.z)), dtype=np.float32)
-    bounds_max = bounds_min + np.array(
-        (
-            float(hu_volume.shape[0]) * vx,
-            float(hu_volume.shape[1]) * vy,
-            float(hu_volume.shape[2]) * vz,
-        ),
-        dtype=np.float32,
-    )
+    bounds_min = np.array((float(origin.x), float(origin.y), float(origin.z)), dtype=np.float64)
+    voxel_size_m = np.array((vx, vy, vz), dtype=np.float64)
+    bounds_max = bounds_min + np.array(hu_volume.shape) * voxel_size_m
 
     # Convert CT HU to a true linear attenuation coefficient in m^-1 using
     # mu = mu_water * (1 + HU / 1000). The configurable monoenergetic water
@@ -245,7 +304,6 @@ def generate_drr_from_hu_volume_iter(
 
     camera_matrix = camera_obj.matrix_world
     camera_origin_m = np.array(camera_matrix.translation, dtype=np.float64)
-    camera_origin = camera_origin_m.astype(np.float32)
     # Blender renders through the camera's *normalized* world matrix: scaling
     # the camera object only changes how it is drawn in the viewport, never
     # what it sees. Normalizing the columns strips that scale (uniform or not)
@@ -253,7 +311,6 @@ def generate_drr_from_hu_volume_iter(
     # view and a render show.
     rotation_m = np.array(camera_matrix.to_3x3(), dtype=np.float64)
     rotation_m /= np.maximum(np.linalg.norm(rotation_m, axis=0, keepdims=True), 1e-12)
-    rotation = rotation_m.astype(np.float32)
 
     local_bottom_left_m = np.array(bottom_left, dtype=np.float64)
     local_bottom_right_m = np.array(bottom_right, dtype=np.float64)
@@ -265,13 +322,8 @@ def generate_drr_from_hu_volume_iter(
     frame_width_m = float(np.linalg.norm(rotation_m @ (local_bottom_right_m - local_bottom_left_m)))
     frame_height_m = float(np.linalg.norm(rotation_m @ (local_top_left_m - local_bottom_left_m)))
 
-    local_bottom_left = local_bottom_left_m.astype(np.float32)
-    local_bottom_right = local_bottom_right_m.astype(np.float32)
-    local_top_left = local_top_left_m.astype(np.float32)
-    local_top_right = local_top_right_m.astype(np.float32)
-
     is_orthographic = str(getattr(camera_obj.data, "type", "PERSP")).upper() == "ORTHO"
-    orthographic_direction = rotation @ np.array((0.0, 0.0, -1.0), dtype=np.float32)
+    orthographic_direction = rotation_m @ np.array((0.0, 0.0, -1.0))
     orthographic_direction /= max(np.linalg.norm(orthographic_direction), 1e-8)
 
     # Blender's view frame sits one unit in front of the camera, so parallel
@@ -293,85 +345,52 @@ def generate_drr_from_hu_volume_iter(
     line_integrals = np.zeros((detector_height, detector_width), dtype=np.float32)
     rays_per_chunk_target = DRR_RAYS_PER_CHUNK
     rows_per_chunk = max(1, min(detector_height, rays_per_chunk_target // max(1, detector_width)))
-    sample_block = DRR_SAMPLE_BLOCK
 
-    pixel_u = (np.arange(detector_width, dtype=np.float32) + 0.5) / float(detector_width)
+    pixel_u = (np.arange(detector_width) + 0.5) / float(detector_width)
 
     for row_start in range(0, detector_height, rows_per_chunk):
         row_end = min(detector_height, row_start + rows_per_chunk)
         # Row 0 must map to the top of the camera frame so the rendered image
         # matches the ImagePositionPatient/column-direction metadata written
         # below (which anchor the image at top_left).
-        pixel_v = 1.0 - (np.arange(row_start, row_end, dtype=np.float32) + 0.5) / float(detector_height)
+        pixel_v = 1.0 - (np.arange(row_start, row_end) + 0.5) / float(detector_height)
         uu, vv = np.meshgrid(pixel_u, pixel_v, indexing='xy')
 
-        bottom_edge = local_bottom_left[None, None, :] + (local_bottom_right - local_bottom_left)[None, None, :] * uu[:, :, None]
-        top_edge = local_top_left[None, None, :] + (local_top_right - local_top_left)[None, None, :] * uu[:, :, None]
+        bottom_edge = local_bottom_left_m[None, None, :] + (local_bottom_right_m - local_bottom_left_m)[None, None, :] * uu[:, :, None]
+        top_edge = local_top_left_m[None, None, :] + (local_top_right_m - local_top_left_m)[None, None, :] * uu[:, :, None]
         detector_points_local = bottom_edge + (top_edge - bottom_edge) * vv[:, :, None]
         ray_count = detector_points_local.shape[0] * detector_points_local.shape[1]
-        detector_points_local = detector_points_local.reshape(ray_count, 3).astype(np.float32, copy=False)
+        detector_points_local = detector_points_local.reshape(ray_count, 3)
 
         if is_orthographic:
-            origins = detector_points_local @ rotation.T + camera_origin[None, :]
+            origins = detector_points_local @ rotation_m.T + camera_origin_m[None, :]
             directions = np.repeat(orthographic_direction[None, :], ray_count, axis=0)
             back_off = origins @ orthographic_direction - nearest_corner_projection
             if np.any(back_off > 0.0):
-                # Every ray is moved back until it starts a step before the
-                # grid. Sliding along a parallel ray leaves the positions it
-                # samples inside the grid unchanged, and the ray-box entry
-                # distance skips the empty stretch, so no samples are added.
-                back_off = np.maximum(back_off, 0.0) + np.float32(step_size)
+                # Every ray is moved back until it starts just before the
+                # grid. Sliding along a parallel ray leaves its path through
+                # the grid unchanged.
+                back_off = np.maximum(back_off, 0.0) + step_size
                 origins = origins - orthographic_direction[None, :] * back_off[:, None]
         else:
-            origins = np.repeat(camera_origin[None, :], ray_count, axis=0)
-            directions = detector_points_local @ rotation.T
+            origins = np.repeat(camera_origin_m[None, :], ray_count, axis=0)
+            directions = detector_points_local @ rotation_m.T
             norms = np.linalg.norm(directions, axis=1, keepdims=True)
             directions = directions / np.maximum(norms, 1e-8)
 
         entry_t, exit_t, valid = _ray_box_intersections(origins, directions, bounds_min, bounds_max)
-        chunk_integrals = np.zeros(ray_count, dtype=np.float32)
+        chunk_integrals = np.zeros(ray_count)
 
         if np.any(valid):
-            path_lengths = exit_t[valid] - entry_t[valid]
-            max_samples = int(math.ceil(float(path_lengths.max()) / step_size))
-
-            for sample_start in range(0, max_samples, sample_block):
-                sample_end = min(max_samples, sample_start + sample_block)
-                sample_offsets = np.arange(sample_start, sample_end, dtype=np.float32) * step_size
-                # Integrate the final, possibly shorter segment using its own
-                # midpoint and length. A fixed midpoint/full-step weight can
-                # drop short paths entirely or overestimate their attenuation.
-                segment_lengths = np.clip(
-                    (exit_t - entry_t)[None, :] - sample_offsets[:, None],
-                    0.0,
-                    step_size,
-                )
-                t_values = entry_t[None, :] + sample_offsets[:, None] + 0.5 * segment_lengths
-                active_samples = valid[None, :] & (segment_lengths > 0.0)
-                if not np.any(active_samples):
-                    continue
-
-                sample_positions = origins[None, :, :] + directions[None, :, :] * t_values[:, :, None]
-                ix = np.floor((sample_positions[:, :, 0] - bounds_min[0]) / vx).astype(np.int32, copy=False)
-                iy = np.floor((sample_positions[:, :, 1] - bounds_min[1]) / vy).astype(np.int32, copy=False)
-                iz = np.floor((sample_positions[:, :, 2] - bounds_min[2]) / vz).astype(np.int32, copy=False)
-
-                inside = (
-                    active_samples
-                    & (ix >= 0)
-                    & (ix < hu_volume.shape[0])
-                    & (iy >= 0)
-                    & (iy < hu_volume.shape[1])
-                    & (iz >= 0)
-                    & (iz < hu_volume.shape[2])
-                )
-                if not np.any(inside):
-                    continue
-
-                attenuation_samples = np.zeros(t_values.shape, dtype=np.float32)
-                attenuation_samples[inside] = attenuation_volume[ix[inside], iy[inside], iz[inside]]
-                attenuation_samples *= segment_lengths
-                chunk_integrals += np.sum(attenuation_samples, axis=0, dtype=np.float32)
+            chunk_integrals[valid] = _exact_line_integrals(
+                attenuation_volume,
+                origins[valid],
+                directions[valid],
+                entry_t[valid],
+                exit_t[valid],
+                bounds_min,
+                voxel_size_m,
+            )
 
         line_integrals[row_start:row_end, :] = chunk_integrals.reshape(row_end - row_start, detector_width)
 

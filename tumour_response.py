@@ -20,9 +20,16 @@ def course(*args, **kwargs):
 
 
 def course_iter(
-    truth, schedule, *, followup=0, clonogens_mm3=0.0, growth_scale=1.0, sensitivity_scale=1.0, return_fields=False
+    truth, schedule, *, followup=0, clonogens_mm3=0.0, growth_scale=1.0, sensitivity_scale=1.0, return_fields=False,
+    seed=42,
 ):
-    """Each (day, PLAN dataset, multiplier) specifies one model exposure, including variable plans."""
+    """Each (day, PLAN dataset, multiplier) specifies one model exposure, including variable plans.
+
+    Burden and TCP during treatment are expected (mean) values. With
+    ``clonogens_mm3`` set, follow-up instead regrows one random draw of whole
+    surviving cells, repeatable through ``seed``. Without it there is no cell
+    count to draw from, so arbitrarily small densities regrow.
+    """
     validate_truth(truth)
     params = json.loads(str(truth["parameters"]))
     settings = GrowthSettings(**json.loads(str(truth["growth_settings"])))
@@ -107,6 +114,11 @@ def course_iter(
         result.update(expected_survivors=expected, poisson_tcp=float(np.exp(-expected)))
     if return_fields:
         result["end_density"] = density.copy()
+    if clonogens_mm3 and followup:
+        density, survivors = draw_surviving_clonogens(
+            density, truth["clonogen_fraction"], spacing**3, clonogens_mm3, seed
+        )
+        result.update(regrowth_survivors=survivors, regrowth_seed=seed)
     if density.sum() >= baseline:
         result["return_to_baseline_day"] = 0
     for day in range(1, followup + 1):
@@ -120,13 +132,28 @@ def course_iter(
     return result
 
 
-def paired_cohort(cases, *, samples=10, seed=42, relative_sd=0.1, followup=0):
+def draw_surviving_clonogens(density, clonogen_fraction, voxel_mm3, clonogens_mm3, seed):
+    """Replace expected survivors by a random whole number of cells per voxel.
+
+    Averaged over many tumours, a voxel may hold 0.001 surviving clonogens. In
+    any one tumour it holds none or at least one, so only whole cells may seed
+    regrowth. Counts are Poisson distributed about the expected value, which
+    makes the chance of no survivors anywhere equal to the reported Poisson
+    TCP. Returns ``(density, survivors)``.
+    """
+    full_voxel = clonogen_fraction * voxel_mm3 * clonogens_mm3
+    survivors = np.random.default_rng(seed).poisson(density * full_voxel)
+    whole = np.divide(survivors, full_voxel, out=np.zeros_like(density), where=full_voxel > 0)
+    return np.minimum(whole, 1), int(survivors.sum())
+
+
+def paired_cohort(cases, *, samples=10, seed=42, relative_sd=0.1, followup=0, clonogens_mm3=0.0):
     """Paired synthetic scenarios with identical parameter draws across plans in each case."""
     if not isinstance(samples, int) or samples < 1 or not 0 <= relative_sd <= 1:
         raise ValueError("Invalid ensemble parameters")
     rng = np.random.default_rng(seed)
     rows = []
-    for case_id, truth, plans in cases:
+    for case_index, (case_id, truth, plans) in enumerate(cases):
         if len(plans) < 2:
             raise ValueError("Provide at least two plans per phantom")
         reference = None
@@ -136,10 +163,18 @@ def paired_cohort(cases, *, samples=10, seed=42, relative_sd=0.1, followup=0):
             if not isinstance(interval, int) or interval < 0:
                 raise ValueError("Invalid interval")
             static = score_plan(truth, ds, n)
-            schedule = [(i * interval, ds, 1 / n) for i in range(n)]
+            schedule = [(k * interval, ds, 1 / n) for k in range(n)]
             ratios = [
-                course(truth, schedule, growth_scale=g, sensitivity_scale=s, followup=followup)["followup_burden_ratio"]
-                for g, s in draws
+                course(
+                    truth,
+                    schedule,
+                    growth_scale=g,
+                    sensitivity_scale=s,
+                    followup=followup,
+                    clonogens_mm3=clonogens_mm3,
+                    seed=[seed, case_index, i],
+                )["followup_burden_ratio"]
+                for i, (g, s) in enumerate(draws)
             ]
             if reference is None:
                 reference = np.asarray(ratios)
@@ -159,7 +194,9 @@ def paired_cohort(cases, *, samples=10, seed=42, relative_sd=0.1, followup=0):
                     percentiles_5_50_95=np.percentile(ratios, [5, 50, 95]).tolist(),
                 )
             )
-    return dict(seed=seed, samples=samples, relative_sd=relative_sd, results=rows)
+    return dict(
+        seed=seed, samples=samples, relative_sd=relative_sd, clonogens_mm3=clonogens_mm3, results=rows
+    )
 
 
 def compare_exports(manifest, output):
@@ -187,6 +224,7 @@ def compare_exports(manifest, output):
         seed=spec.get("seed", 42),
         relative_sd=spec.get("relative_sd", 0.1),
         followup=spec.get("followup", 0),
+        clonogens_mm3=spec.get("clonogens_mm3", 0.0),
     )
     report["research_only"] = True
     data = json.dumps(report, allow_nan=False, indent=2)

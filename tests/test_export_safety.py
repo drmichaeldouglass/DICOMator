@@ -489,15 +489,15 @@ def test_relative_export_path_of_a_saved_file_stays_beside_the_blend(monkeypatch
     assert utils.resolve_output_directory("//DICOM_Export") == str(blend_dir / "DICOM_Export")
 
 
-def test_drr_memory_accounts_for_detector_and_sample_blocks():
+def test_drr_memory_estimate_covers_measured_peaks():
     scene = SimpleNamespace(render=SimpleNamespace(
         resolution_x=1920, resolution_y=1080, resolution_percentage=100,
     ))
     props = _props(ui_mode="ADVANCED", export_image_series=False, export_drr=True)
     estimate = operators.estimate_export_memory
-    assert estimate(32**3, props, scene) >= 46_761_965
+    assert estimate(32**3, props, scene) >= 51_690_000
     scene.render.resolution_x, scene.render.resolution_y = 4096, 4
-    assert estimate(32 * 32 * 520, props, scene) >= 68_700_014
+    assert estimate(32 * 32 * 520, props, scene) >= 5_330_000
     scene.render.resolution_x = scene.render.resolution_y = 16384
     assert constants.grid_limits_exceeded(32, 32, 32, estimate(32**3, props, scene))
     props.drr_resolution_scale = 0.1

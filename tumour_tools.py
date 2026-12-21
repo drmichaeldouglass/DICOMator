@@ -556,7 +556,12 @@ class DICOMATOR_OT_score_tumour(_ResearchJob, bpy.types.Operator):
                 schedule = [(i * p.bio_interval, ds, 1 / p.bio_fractions) for i in range(p.bio_fractions)]
                 response = yield from _stage(
                     course_iter(
-                        truth, schedule, followup=p.bio_followup, clonogens_mm3=p.bio_clonogens, return_fields=True
+                        truth,
+                        schedule,
+                        followup=p.bio_followup,
+                        clonogens_mm3=p.bio_clonogens,
+                        return_fields=True,
+                        seed=p.bio_rng,
                     ),
                     0.1,
                     0.98,

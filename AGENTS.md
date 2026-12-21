@@ -8,10 +8,11 @@
   - `panels.py` / `operators.py` – UI panels and operators exposed in the 3D Viewport sidebar.
   - `voxelization.py` – Mesh voxelization helpers that populate voxel grids and estimate selection bounds.
   - `artifacts.py` – Synthetic artifact generators (noise, streaks, rings, partial volume, motion). Artifacts should be grounded by physical models where possible. 
+  - `dicom_common.py` – `StudyDetails` (patient, study, frame of reference) and the DICOM modules every writer shares. Exporters take `study=` and also accept its fields as keyword arguments.
   - `dicom_export.py` – Writes voxel grids to DICOM slices via pydicom when available.
   - `constants.py` – Core HU constants and optional imports (pydicom, Dataset helpers), plus the Basic/Intermediate/Advanced UI mode table and the helpers that resolve which settings a mode applies.
   - `utils.py` – Lightweight helpers for property access and UI refresh.
-  - `drr.py` – Digitally Reconstructed Radiograph (DRR) generator; performs ray-casting through the voxel HU grid to simulate planar X-ray projections.
+  - `drr.py` – Digitally Reconstructed Radiograph (DRR) generator; integrates the exact path length through each voxel of the HU grid (Siddon) to simulate planar X-ray projections.
   - `rtdose_export.py` – Exports a synthetic 3D dose distribution as an RT-DOSE DICOM object via pydicom.
   - `rtstruct_export.py` – Exports mesh-derived contours as an RT-STRUCT DICOM object (Region of Interest sequences) via pydicom.
   - `download_wheels.py` / `wheels/` – Unmodified PyPI wheels declared in the extension manifest and installed by Blender.

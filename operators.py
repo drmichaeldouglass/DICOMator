@@ -12,10 +12,11 @@ import os
 import shutil
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from types import SimpleNamespace
-from typing import Generator, Iterable, Sequence
+from typing import Callable, Generator, Iterable, Sequence
 
 import bpy
 import numpy as np
@@ -57,6 +58,7 @@ from .constants import (
     ui_mode_of,
     validate_dicom_pixel_size,
 )
+from .dicom_common import StudyDetails
 from .dicom_export import export_projection_to_dicom, export_voxel_grid_to_dicom_iter
 from .drr import drr_camera_error, estimate_export_memory, generate_drr_from_hu_volume_iter
 from .rtdose_export import export_rtdose_to_dicom
@@ -561,6 +563,475 @@ def _finalize_atomic_output_directory(
     os.replace(staging_dir, final_output_dir)
 
 
+class _ExportError(Exception):
+    """A problem that ends the export and is shown to the user as written."""
+
+
+def _raise_on_error(result: dict) -> dict:
+    """Return a writer's result, turning a reported failure into an exception."""
+    if 'error' in result:
+        raise _ExportError(result['error'])
+    return result
+
+
+@dataclass(frozen=True)
+class _ExportGrid:
+    """The voxel grid shared by every object and phase of one export.
+
+    A single grid keeps the files in one coordinate space, which is what makes
+    their common Frame of Reference UID meaningful.
+    """
+
+    #: Evaluated geometry by object, reused by the voxelizer. ``None`` for 4D
+    #: exports, whose geometry is rebuilt in every phase.
+    prepared: dict | None
+    #: ``(min_x, max_x, min_y, max_y, min_z, max_z)`` in metres, unpadded.
+    bounds: tuple[float, float, float, float, float, float]
+    padded_bounds: tuple[float, float, float, float, float, float]
+    #: Voxel counts ``(width, height, depth)``.
+    size: tuple[int, int, int]
+
+
+@dataclass(frozen=True)
+class _PhaseExport:
+    """Everything the output stages need to know about one phase."""
+
+    context: bpy.types.Context
+    config: dict
+    report: Callable[[set, str], None]
+    grid: _ExportGrid
+    study: StudyDetails
+    depsgraph: bpy.types.Depsgraph
+    camera: bpy.types.Object | None
+    frame: int
+    phase_index: int
+    num_phases: int
+
+    @property
+    def props(self):
+        return self.config['props']
+
+    @property
+    def is_4d(self) -> bool:
+        return self.num_phases > 1
+
+    @property
+    def file_phase(self) -> int | None:
+        """Phase number used in file names, or ``None`` for a single phase."""
+        return self.phase_index if self.is_4d else None
+
+    @property
+    def temporal_position(self) -> dict[str, int | None]:
+        """DICOM temporal position arguments for the image writers."""
+        return dict(
+            number_of_temporal_positions=self.num_phases if self.is_4d else None,
+            temporal_position_index=self.file_phase,
+            temporal_position_identifier=self.file_phase,
+        )
+
+    def describe(self, type_suffix: str = "") -> str:
+        """Return the series description for one output of this phase.
+
+        The phase and output type are what tell the series of one export
+        apart, so a long description gives way to them rather than pushing
+        them past the 64-byte limit.
+        """
+        phase_suffix = ""
+        if self.is_4d:
+            # Label phases with their position in the respiratory/acquisition
+            # cycle starting at 0% (4DCT convention).
+            percent = ((self.phase_index - 1) / self.num_phases) * 100.0
+            phase_suffix = f" - Phase {self.phase_index} ({percent:.1f}%)"
+        return describe_with_suffix(
+            _series_description(self.props.series_description), phase_suffix + type_suffix, "DICOMator Export"
+        )
+
+    def series_number(self, *preceding_outputs: str) -> int:
+        """Number this phase's series after all phases of the preceding outputs."""
+        enabled = sum(int(self.config[output]) for output in preceding_outputs)
+        return self.phase_index + self.num_phases * enabled
+
+    def voxelize_iter(self, voxelizer, objects, messages=None, **options):
+        """Voxelize ``objects`` onto the shared grid with ``voxelizer``."""
+        return voxelizer(
+            objects,
+            voxel_size=self.config['voxel_size_m'],
+            padding=0,
+            bbox_override=self.grid.padded_bounds,
+            apply_modifiers=self.config['apply_modifiers'],
+            depsgraph=self.depsgraph,
+            messages=messages,
+            prepared=self.grid.prepared,
+            allow_empty=self.is_4d,
+            **options,
+        )
+
+    def warn(self, messages: Iterable[str]) -> None:
+        for message in messages:
+            self.report({'WARNING'}, f"Frame {self.frame}: {message}")
+
+
+def _measure_export_grid_iter(
+    context: bpy.types.Context, config: dict, start: float, end: float,
+) -> Generator[float, None, _ExportGrid]:
+    """Find the unified bounding box of every exported object, and its grid.
+
+    A single-phase export prepares each mesh here (BVH + bounds) and reuses
+    that geometry during voxelization. A 4D export must re-evaluate per frame,
+    so it only sweeps the bounds.
+    """
+    frames = config['frames']
+    apply_modifiers = config['apply_modifiers']
+    prepared = None
+    if len(frames) == 1:
+        scene = context.scene
+        saved_frame, saved_subframe = scene.frame_current, scene.frame_subframe
+        scene.frame_set(int(frames[0]), subframe=float(config.get('subframe', 0.0)))
+        try:
+            prepared = yield from _run_subtask(
+                prepare_object_geometry_iter(
+                    config['export_objects'],
+                    context.evaluated_depsgraph_get(),
+                    apply_modifiers=apply_modifiers,
+                ),
+                start,
+                end,
+            )
+        finally:
+            scene.frame_set(saved_frame, subframe=saved_subframe)
+        if not prepared:
+            raise _ExportError("No valid mesh geometry found in the selected objects")
+        # Even entries are minima and odd entries maxima.
+        object_bounds = [geometry[1] for geometry in prepared.values()]
+        bounds = tuple(
+            (max if side % 2 else min)(each[side] for each in object_bounds) for side in range(6)
+        )
+    else:
+        bounds = yield from _run_subtask(
+            _bounds_across_frames_iter(context, config['export_objects'], frames, apply_modifiers=apply_modifiers),
+            start,
+            end,
+        )
+    padded_bounds = _pad_bounds(bounds, config['voxel_size_m'], 1)
+    return _ExportGrid(
+        prepared, bounds, padded_bounds, _estimate_grid_dimensions(padded_bounds, config['voxel_size_m'])
+    )
+
+
+def _check_export_grid(grid: _ExportGrid, context: bpy.types.Context, config: dict, report) -> None:
+    """Refuse grids that DICOM cannot store or that exceed the guardrails."""
+    props = config['props']
+    width, height, depth = grid.size
+    if config['export_image_series']:
+        validate_dicom_pixel_size(width, height, bytes_per_pixel=2)
+    if config['export_rtdose']:
+        validate_dicom_pixel_size(width, height, bytes_per_pixel=4, frames=depth)
+    total_voxels = width * height * depth
+    peak_bytes = estimate_export_memory(total_voxels, props, context.scene)
+    if not grid_limits_exceeded(width, height, depth, peak_bytes):
+        return
+    bounds = grid.bounds
+    size_text = (
+        f"{width}x{height}x{depth} "
+        f"({total_voxels:,} voxels). "
+        f"Estimated peak memory: {peak_bytes / (1024**3):.2f} GiB. "
+        f"Selection size: {(bounds[1] - bounds[0]):.3f}x{(bounds[3] - bounds[2]):.3f}x{(bounds[5] - bounds[4]):.3f}m."
+    )
+    if not oversized_grids_allowed(props):
+        raise _ExportError(
+            f"Voxel grid too large: {size_text} "
+            f"Limits: {describe_grid_limits()}. "
+            "Increase the voxel spacing or enable 'Allow Oversized Grids' "
+            "in the Export panel (Research mode)."
+        )
+    report(
+        {'WARNING'},
+        f"Voxel grid very large: {size_text} "
+        "Continuing anyway (oversized grids allowed). "
+        "This may be slow or run out of memory.",
+    )
+
+
+def _export_images_iter(
+    phase: _PhaseExport, start: float, span: float,
+) -> Generator[float, None, dict | None]:
+    """Voxelize the image meshes once, then write the CT/MR series and/or DRR.
+
+    Each enabled output takes ``span`` of the progress bar. Returns the image
+    series references for the RT Structure Set, or ``None`` without a series.
+    """
+    config = phase.config
+    is_mr = config['dicom_modality'] == "MR"
+    messages: list[str] = []
+    grid, origin, _size = yield from _run_subtask(
+        phase.voxelize_iter(
+            voxelize_objects_to_hu_iter,
+            config['ct_objects'],
+            messages,
+            # MR represents air as signal void (0), not as -1000 HU.
+            background_value=0.0 if is_mr else AIR_DENSITY,
+            value_for_object=partial(_image_intensity, modality=config['modality_key']),
+            use_object_priority=ui_feature_visible(phase.props, UI_FEATURE_OBJECT_PRIORITY),
+        ),
+        start,
+        start + span * 0.45,
+    )
+    phase.warn(messages)
+
+    references = None
+    drr_start, drr_end = start + span * 0.45, start + span
+    if config['export_image_series']:
+        references = yield from _write_image_series_iter(phase, grid, origin, start + span * 0.45, start + span)
+        drr_start, drr_end = start + span, start + 2 * span
+    if config['export_drr']:
+        if is_mr:
+            # MR intensities are signal, not attenuation. Release them before
+            # the DRR stage voxelizes CT numbers, so only one grid is held.
+            grid = None
+        yield from _write_drr_iter(phase, grid, origin, drr_start, drr_end)
+    return references
+
+
+def _write_image_series_iter(
+    phase: _PhaseExport, voxels: np.ndarray, origin: Vector, start: float, end: float,
+) -> Generator[float, None, dict]:
+    """Apply the artifacts and write one CT or MR series."""
+    config, props = phase.config, phase.props
+    modality = config['dicom_modality']
+    artifacts_end = start + (end - start) * 0.1 / 0.55
+    image = yield from _run_subtask(
+        _apply_configured_artifacts_iter(voxels, props, phase_index=phase.phase_index), start, artifacts_end,
+    )
+    series_uid = shared_constants.generate_uid()
+    result = yield from _run_subtask(
+        export_voxel_grid_to_dicom_iter(
+            image,
+            config['voxel_size_m'],
+            config['output_dir'],
+            origin,
+            study=phase.study,
+            series_description=phase.describe(),
+            direct_hu=True,
+            dicom_modality=modality,
+            mr_weighting=config['modality_key'] if modality == "MR" else None,
+            series_instance_uid=series_uid,
+            series_number=phase.series_number(),
+            phase_index=phase.file_phase,
+            derivation_description=(
+                f"Synthetic {modality} voxelization from Blender geometry; "
+                f"artifact seed {getattr(props, 'artifact_seed', 0)}; phase {phase.phase_index}"
+            ),
+            **phase.temporal_position,
+        ),
+        artifacts_end,
+        end,
+    )
+    _raise_on_error(result)
+    return dict(
+        referenced_ct_series_instance_uid=series_uid,
+        referenced_ct_sop_class_uid=result.get('sop_class_uid'),
+        referenced_ct_sop_instance_uids=list(result.get('sop_instance_uids') or []),
+    )
+
+
+def _write_drr_iter(
+    phase: _PhaseExport, hu_volume: np.ndarray | None, origin: Vector, start: float, end: float,
+) -> Generator[float, None, None]:
+    """Project the CT numbers through the scene camera and write the DRR.
+
+    Pass ``hu_volume=None`` for an MR export: its background (0) would read as
+    water, so CT numbers are voxelized here with an air background.
+    """
+    config, props = phase.config, phase.props
+    if hu_volume is None:
+        middle = start + (end - start) * 0.5
+        hu_volume, _origin, _size = yield from _run_subtask(
+            phase.voxelize_iter(
+                voxelize_objects_to_hu_iter,
+                config['ct_objects'],
+                background_value=AIR_DENSITY,
+                value_for_object=_drr_hu_for_mr_export,
+                use_object_priority=ui_feature_visible(props, UI_FEATURE_OBJECT_PRIORITY),
+            ),
+            start,
+            middle,
+        )
+        start = middle
+    projection, metadata = yield from _run_subtask(
+        generate_drr_from_hu_volume_iter(
+            hu_volume,
+            config['voxel_size_m'],
+            origin,
+            phase.context.scene,
+            phase.camera,
+            resolution_scale=get_float_prop(props, "drr_resolution_scale", 1.0),
+            # Percentile auto-windowing varies per image; use the fixed
+            # physical mapping for 4D so intensities are comparable across
+            # phases.
+            fixed_normalization=phase.is_4d,
+            water_attenuation_coefficient_m_inv=get_float_prop(props, "drr_water_attenuation_m_inv", 20.0),
+        ),
+        start,
+        end,
+    )
+    named_drr = "DRR" in _series_description(props.series_description).upper()
+    _raise_on_error(export_projection_to_dicom(
+        projection,
+        config['output_dir'],
+        filename=f"Phase_{phase.phase_index:03d}_DRR.dcm" if phase.is_4d else "DRR_Image_0001.dcm",
+        study=phase.study,
+        series_description=phase.describe("" if named_drr else " - DRR"),
+        pixel_spacing_mm=metadata.get("pixel_spacing_mm"),
+        image_position_patient=metadata.get("image_position_patient"),
+        image_orientation_patient=metadata.get("image_orientation_patient"),
+        series_instance_uid=shared_constants.generate_uid(),
+        series_number=phase.series_number('export_image_series'),
+        instance_number=1,
+        derivation_description=(
+            "Synthetic monoenergetic DRR from Blender geometry; "
+            f"water attenuation coefficient "
+            f"{metadata['water_attenuation_coefficient_m_inv']:.6g} m^-1"
+        ),
+        **phase.temporal_position,
+    ))
+
+
+def _export_dose_iter(phase: _PhaseExport, start: float, span: float) -> Generator[float, None, None]:
+    """Voxelize the dose meshes and write the RT Dose and its RT Plan."""
+    config, props = phase.config, phase.props
+    messages: list[str] = []
+    dose, origin, _size = yield from _run_subtask(
+        phase.voxelize_iter(
+            voxelize_objects_to_dose_iter,
+            config['dose_objects'],
+            messages,
+            accumulate=getattr(props, "dose_accumulation", "SUM") == "SUM",
+        ),
+        start,
+        start + span * 0.9,
+    )
+    phase.warn(messages)
+    _raise_on_error(export_rtdose_to_dicom(
+        dose,
+        config['voxel_size_m'],
+        origin,
+        config['output_dir'],
+        study=phase.study,
+        series_description=phase.describe(" - RT Dose"),
+        dose_type=getattr(props, "dose_type", "PHYSICAL"),
+        dose_summation_type=getattr(props, "dose_summation_type", "PLAN"),
+        series_instance_uid=shared_constants.generate_uid(),
+        series_number=phase.series_number('export_image_series', 'export_drr'),
+        phase_index=phase.file_phase,
+        derivation_description="Synthetic plan-level RT Dose voxelized from Blender geometry",
+    ))
+
+
+def _export_structures_iter(
+    phase: _PhaseExport, image_references: dict | None, start: float, span: float,
+) -> Generator[float, None, None]:
+    """Contour the structure meshes and write the RT Structure Set."""
+    config = phase.config
+    min_x, _max_x, min_y, _max_y, min_z, _max_z = phase.grid.padded_bounds
+    result = yield from _run_subtask(
+        export_rtstruct_to_dicom_iter(
+            config['struct_objects'],
+            bbox_min=Vector((min_x, min_y, min_z)),
+            voxel_size=config['voxel_size_m'],
+            n_slices=phase.grid.size[2],
+            output_dir=config['output_dir'],
+            depsgraph=phase.depsgraph,
+            study=phase.study,
+            series_description=phase.describe(" - RT Structure"),
+            apply_modifiers=config['apply_modifiers'],
+            series_instance_uid=shared_constants.generate_uid(),
+            series_number=phase.series_number('export_image_series', 'export_drr', 'export_rtdose'),
+            phase_index=phase.file_phase,
+            derivation_description="Synthetic RT Structure Set contoured from Blender geometry",
+            **(image_references or {}),
+        ),
+        start,
+        start + span,
+    )
+    for warning in _raise_on_error(result).get('warnings') or []:
+        phase.report({'WARNING'}, warning)
+
+
+def _phase_camera(context: bpy.types.Context, depsgraph, frame: int, warn_once) -> bpy.types.Object:
+    """Return the evaluated camera for this frame's DRR."""
+    camera = context.scene.camera
+    camera_error = drr_camera_error(camera)
+    if camera_error:
+        raise _ExportError(f"Frame {frame}: {camera_error}")
+    camera = camera.evaluated_get(depsgraph)
+    if camera.data.type == 'PERSP':
+        warn_once("Perspective DRRs omit patient-space geometry")
+    return camera
+
+
+def _export_phase_iter(
+    context: bpy.types.Context,
+    config: dict,
+    report,
+    grid: _ExportGrid,
+    study: StudyDetails,
+    phase_index: int,
+    warn_once: Callable[[str], None],
+    start: float,
+    end: float,
+) -> Generator[float, None, None]:
+    """Write every enabled output for one frame, sharing progress equally."""
+    frame = config['frames'][phase_index - 1]
+    outputs = ('export_image_series', 'export_drr', 'export_rtdose', 'export_rtstruct')
+    num_outputs = max(1, sum(bool(config[output]) for output in outputs))
+
+    context.scene.frame_set(frame, subframe=float(config.get('subframe', 0.0)))
+    depsgraph = context.evaluated_depsgraph_get()
+    check_end = start + 0.02 * (end - start) / num_outputs
+    non_manifold = yield from _run_subtask(
+        _non_manifold_names_iter(
+            config['export_objects'], apply_modifiers=config['apply_modifiers'], depsgraph=depsgraph,
+        ),
+        start,
+        check_end,
+    )
+    if non_manifold:
+        shown = ", ".join(non_manifold[:5])
+        suffix = "..." if len(non_manifold) > 5 else ""
+        report(
+            {'WARNING'},
+            f"Frame {frame}: Non-manifold meshes may voxelize/contour incorrectly: {shown}{suffix}",
+        )
+    phase = _PhaseExport(
+        context=context,
+        config=config,
+        report=report,
+        grid=grid,
+        study=study,
+        depsgraph=depsgraph,
+        camera=_phase_camera(context, depsgraph, frame, warn_once) if config['export_drr'] else None,
+        frame=frame,
+        phase_index=phase_index,
+        num_phases=len(config['frames']),
+    )
+    yield check_end
+
+    span = (end - check_end) / num_outputs
+    position = check_end
+    image_references = None
+    if config['ct_objects'] and (config['export_image_series'] or config['export_drr']):
+        # Each stage frees its grids on return: the peak memory estimate
+        # treats the image and dose stages as separate high-water marks.
+        image_references = yield from _export_images_iter(phase, position, span)
+        position += span * (int(config['export_image_series']) + int(config['export_drr']))
+    if config['export_rtdose'] and config['dose_objects']:
+        yield from _export_dose_iter(phase, position, span)
+        position += span
+    if config['export_rtstruct'] and config['struct_objects']:
+        yield from _export_structures_iter(phase, image_references, position, span)
+    yield end
+
+
 class DICOMATOR_OT_export_dicom(Operator):
     """Export selected meshes to enabled DICOM outputs (ESC cancels)."""
 
@@ -893,507 +1364,69 @@ class DICOMATOR_OT_export_dicom(Operator):
         """Generator that performs the full export, yielding 0..1 progress."""
 
         props = config['props']
-        frames: list[int] = config['frames']
-        subframe = float(config.get('subframe', 0.0))
-        num_phases = len(frames)
-        voxel_size_m: tuple[float, float, float] = config['voxel_size_m']
-        apply_modifiers: bool = config['apply_modifiers']
-        output_dir: str = config['output_dir']
-        final_output_dir: str = config['final_output_dir']
-        dicom_modality: str = config['dicom_modality']
-        export_image_series: bool = config['export_image_series']
-        export_drr: bool = config['export_drr']
-        export_rtdose: bool = config['export_rtdose']
-        export_rtstruct: bool = config['export_rtstruct']
-        ct_objects = config['ct_objects']
-        dose_objects = config['dose_objects']
-        struct_objects = config['struct_objects']
-        padding_voxels = 1
-
-        # MR represents air as signal void (0), not as -1000 HU.
-        background_value = 0.0 if dicom_modality == "MR" else AIR_DENSITY
-
-        # ------------------------------------------------------------------
-        # Compute a UNIFIED bounding box across enabled export objects
-        # (CT + RTDOSE + RTSTRUCT as requested) so exported files share the
-        # same coordinate space and FrameOfReferenceUID is meaningful.
-        #
-        # Single-phase exports prepare each mesh here (BVH +
-        # bounds) and reuse the prepared geometry during voxelization; 4D
-        # exports must re-evaluate per frame, so they keep the bounds-only
-        # sweep and rebuild geometry inside each phase.
-        # ------------------------------------------------------------------
-        prepared_geometry = None
-        if num_phases == 1:
-            frame_before_prepare = context.scene.frame_current
-            subframe_before_prepare = context.scene.frame_subframe
-            context.scene.frame_set(int(frames[0]), subframe=subframe)
-            try:
-                prepared_geometry = yield from _run_subtask(
-                    prepare_object_geometry_iter(
-                        config['export_objects'],
-                        context.evaluated_depsgraph_get(),
-                        apply_modifiers=apply_modifiers,
-                    ),
-                    0.01,
-                    0.03,
-                )
-            finally:
-                context.scene.frame_set(frame_before_prepare, subframe=subframe_before_prepare)
-            if not prepared_geometry:
-                return {'error': "No valid mesh geometry found in the selected objects"}
-            object_bounds = list(prepared_geometry.values())
-            bounds = (
-                min(geo[1][0] for geo in object_bounds),
-                max(geo[1][1] for geo in object_bounds),
-                min(geo[1][2] for geo in object_bounds),
-                max(geo[1][3] for geo in object_bounds),
-                min(geo[1][4] for geo in object_bounds),
-                max(geo[1][5] for geo in object_bounds),
-            )
-        else:
-            bounds = yield from _run_subtask(
-                _bounds_across_frames_iter(
-                    context,
-                    config['export_objects'],
-                    frames,
-                    apply_modifiers=apply_modifiers,
-                ),
-                0.01,
-                0.03,
-            )
-        padded_bounds = _pad_bounds(bounds, voxel_size_m, padding_voxels)
-        estimated_width, estimated_height, estimated_depth = _estimate_grid_dimensions(padded_bounds, voxel_size_m)
-
-        if export_image_series:
-            validate_dicom_pixel_size(estimated_width, estimated_height, bytes_per_pixel=2)
-        if export_rtdose:
-            validate_dicom_pixel_size(estimated_width, estimated_height, bytes_per_pixel=4, frames=estimated_depth)
-        total_estimated_voxels = estimated_width * estimated_height * estimated_depth
-        estimated_peak_bytes = estimate_export_memory(
-            total_estimated_voxels, props, context.scene
-        )
-        oversized = grid_limits_exceeded(
-            estimated_width,
-            estimated_height,
-            estimated_depth,
-            estimated_peak_bytes,
-        )
-        if oversized:
-            size_text = (
-                f"{estimated_width}x{estimated_height}x{estimated_depth} "
-                f"({total_estimated_voxels:,} voxels). "
-                f"Estimated peak memory: {estimated_peak_bytes / (1024**3):.2f} GiB. "
-                f"Selection size: {(bounds[1] - bounds[0]):.3f}x{(bounds[3] - bounds[2]):.3f}x{(bounds[5] - bounds[4]):.3f}m."
-            )
-            if not oversized_grids_allowed(props):
-                return {
-                    'error': (
-                        f"Voxel grid too large: {size_text} "
-                        f"Limits: {describe_grid_limits()}. "
-                        "Increase the voxel spacing or enable 'Allow Oversized Grids' "
-                        "in the Export panel (Research mode)."
-                    )
-                }
-            self.report(
-                {'WARNING'},
-                (
-                    f"Voxel grid very large: {size_text} "
-                    "Continuing anyway (oversized grids allowed). "
-                    "This may be slow or run out of memory."
-                ),
-            )
-
-        series_description_base = _series_description(props.series_description)
-
-        # Generate study-level UIDs once so enabled outputs belong to one
-        # study and frame of reference.
-        study_uid = shared_constants.generate_uid()
-        frame_of_ref_uid = shared_constants.generate_uid()
-        saved_frame = context.scene.frame_current
-        saved_subframe = context.scene.frame_subframe
-
-        # Build a human-readable list of active export types for reporting.
-        active_types: list[str] = []
-        if export_image_series:
-            active_types.append(dicom_modality)
-        if export_drr:
-            active_types.append("DRR")
-        if export_rtdose:
-            active_types.append("RT Dose")
-        if export_rtstruct:
-            active_types.append("RT Structure")
-        types_label = " + ".join(active_types)
-
-        self.report(
-            {'INFO'},
-            (
-                f"Exporting {num_phases} phase(s) [{types_label}] "
-                f"lateral {config['lateral_mm']}mm / axial {config['axial_mm']}mm. "
-                f"Grid: {estimated_width}x{estimated_height}x{estimated_depth}. "
-                f"Shared StudyUID: {study_uid[:12]}... ForUID: {frame_of_ref_uid[:12]}..."
-            ),
-        )
-
-        warned_perspective = False
+        scene = context.scene
+        num_phases = len(config['frames'])
+        saved_frame, saved_subframe = scene.frame_current, scene.frame_subframe
         work_start = 0.03
-
         try:
-            for phase_index, frame in enumerate(frames, start=1):
-                phase_start = work_start + (1.0 - work_start) * (phase_index - 1) / num_phases
-                phase_end = work_start + (1.0 - work_start) * phase_index / num_phases
+            grid = yield from _measure_export_grid_iter(context, config, 0.01, work_start)
+            _check_export_grid(grid, context, config, self.report)
 
-                # Sub-divide the phase span across active export types.
-                num_active = len(active_types)
-                type_span = (phase_end - phase_start) / max(1, num_active)
-                slot = 0
+            # One set of details, so all outputs belong to one study and
+            # frame of reference.
+            study = StudyDetails(
+                patient_name=props.patient_name,
+                patient_id=props.patient_id,
+                patient_sex=props.patient_sex,
+                patient_birth_date=getattr(props, "patient_birth_date", ""),
+                patient_position=props.patient_position,
+                study_id=getattr(props, "study_id", "1"),
+                accession_number=getattr(props, "accession_number", "1"),
+                study_datetime=config['study_datetime'],
+                study_instance_uid=shared_constants.generate_uid(),
+                frame_of_reference_uid=shared_constants.generate_uid(),
+            )
+            labels = {
+                'export_image_series': config['dicom_modality'],
+                'export_drr': "DRR",
+                'export_rtdose': "RT Dose",
+                'export_rtstruct': "RT Structure",
+            }
+            types_label = " + ".join(label for output, label in labels.items() if config[output])
+            width, height, depth = grid.size
+            self.report(
+                {'INFO'},
+                (
+                    f"Exporting {num_phases} phase(s) [{types_label}] "
+                    f"lateral {config['lateral_mm']}mm / axial {config['axial_mm']}mm. "
+                    f"Grid: {width}x{height}x{depth}. "
+                    f"Shared StudyUID: {study.study_instance_uid[:12]}... "
+                    f"ForUID: {study.frame_of_reference_uid[:12]}..."
+                ),
+            )
+            shown_warnings: set[str] = set()
 
-                context.scene.frame_set(frame, subframe=subframe)
-                depsgraph = context.evaluated_depsgraph_get()
-                non_manifold = yield from _run_subtask(
-                    _non_manifold_names_iter(
-                        config['export_objects'], apply_modifiers=apply_modifiers, depsgraph=depsgraph,
-                    ),
-                    phase_start, phase_start + 0.02 * type_span,
+            def warn_once(message: str) -> None:
+                """Report a warning in the first phase that raises it only."""
+                if message not in shown_warnings:
+                    shown_warnings.add(message)
+                    self.report({'WARNING'}, message)
+
+            phase_span = (1.0 - work_start) / num_phases
+            for phase_index in range(1, num_phases + 1):
+                phase_start = work_start + phase_span * (phase_index - 1)
+                yield from _export_phase_iter(
+                    context, config, self.report, grid, study, phase_index, warn_once,
+                    phase_start, phase_start + phase_span,
                 )
-                if non_manifold:
-                    shown = ", ".join(non_manifold[:5])
-                    suffix = "..." if len(non_manifold) > 5 else ""
-                    self.report(
-                        {'WARNING'},
-                        f"Frame {frame}: Non-manifold meshes may voxelize/contour incorrectly: {shown}{suffix}",
-                    )
-                camera_obj = None
-                if export_drr:
-                    camera_obj = context.scene.camera
-                    camera_error = drr_camera_error(camera_obj)
-                    if camera_error:
-                        return {'error': f"Frame {frame}: {camera_error}"}
-                    camera_obj = camera_obj.evaluated_get(depsgraph)
-                    if camera_obj.data.type == 'PERSP' and not warned_perspective:
-                        self.report({'WARNING'}, "Perspective DRRs omit patient-space geometry")
-                        warned_perspective = True
-                phase_start += 0.02 * type_span
-                type_span = (phase_end - phase_start) / num_active
-                yield phase_start
-
-                phase_suffix = ""
-                if num_phases > 1:
-                    # Label phases with their position in the respiratory/
-                    # acquisition cycle starting at 0% (4DCT convention).
-                    percent = ((phase_index - 1) / num_phases) * 100.0
-                    phase_suffix = f" - Phase {phase_index} ({percent:.1f}%)"
-
-                def describe(type_suffix: str = "", phase_suffix: str = phase_suffix) -> str:
-                    # The phase and output type are what tell the series of
-                    # one export apart, so a long description gives way to
-                    # them rather than pushing them past the 64-byte limit.
-                    return describe_with_suffix(
-                        series_description_base, phase_suffix + type_suffix, "DICOMator Export"
-                    )
-
-                # References collected from image export; RT Struct uses them
-                # when an image series is exported in the same phase.
-                ct_series_uid_for_struct: str | None = None
-                ct_sop_class_uid_for_struct: str | None = None
-                ct_sop_instance_uids_for_struct: list[str] = []
-
-                # ----------------------------------------------------------
-                # Image Series / DRR export from image-type meshes
-                # ----------------------------------------------------------
-                if ct_objects and (export_image_series or export_drr):
-                    t_start = phase_start + slot * type_span
-                    voxel_messages: list[str] = []
-                    hu_array, origin, _dimensions = yield from _run_subtask(
-                        voxelize_objects_to_hu_iter(
-                            ct_objects,
-                            voxel_size=voxel_size_m,
-                            padding=0,
-                            bbox_override=padded_bounds,
-                            apply_modifiers=apply_modifiers,
-                            depsgraph=depsgraph,
-                            background_value=background_value,
-                            messages=voxel_messages,
-                            prepared=prepared_geometry,
-                            allow_empty=num_phases > 1,
-                            value_for_object=partial(_image_intensity, modality=config["modality_key"]),
-                            use_object_priority=ui_feature_visible(props, UI_FEATURE_OBJECT_PRIORITY),
-                        ),
-                        t_start,
-                        t_start + type_span * 0.45,
-                    )
-                    for message in voxel_messages:
-                        self.report({'WARNING'}, f"Frame {frame}: {message}")
-
-                    if export_image_series:
-                        write_start = phase_start + slot * type_span
-                        slot += 1
-                        image_series_uid = shared_constants.generate_uid()
-                        hu_array_to_export = yield from _run_subtask(
-                            _apply_configured_artifacts_iter(
-                                hu_array,
-                                props,
-                                phase_index=phase_index,
-                            ),
-                            write_start + type_span * 0.45,
-                            write_start + type_span * 0.55,
-                        )
-                        result = yield from _run_subtask(
-                            export_voxel_grid_to_dicom_iter(
-                                hu_array_to_export,
-                                voxel_size_m,
-                                output_dir,
-                                origin,
-                                patient_name=props.patient_name,
-                                patient_id=props.patient_id,
-                                patient_sex=props.patient_sex,
-                                patient_birth_date=getattr(props, "patient_birth_date", ""),
-                                series_description=describe(),
-                                direct_hu=True,
-                                patient_position=props.patient_position,
-                                dicom_modality=dicom_modality,
-                                mr_weighting=config['modality_key'] if dicom_modality == "MR" else None,
-                                study_id=getattr(props, "study_id", "1"),
-                                accession_number=getattr(props, "accession_number", "1"),
-                                study_datetime=config['study_datetime'],
-                                study_instance_uid=study_uid,
-                                frame_of_reference_uid=frame_of_ref_uid,
-                                series_instance_uid=image_series_uid,
-                                series_number=phase_index,
-                                number_of_temporal_positions=num_phases if num_phases > 1 else None,
-                                temporal_position_index=phase_index if num_phases > 1 else None,
-                                temporal_position_identifier=phase_index if num_phases > 1 else None,
-                                phase_index=phase_index if num_phases > 1 else None,
-                                derivation_description=(
-                                    f"Synthetic {dicom_modality} voxelization from Blender geometry; "
-                                    f"artifact seed {getattr(props, 'artifact_seed', 0)}; phase {phase_index}"
-                                ),
-                            ),
-                            write_start + type_span * 0.55,
-                            write_start + type_span,
-                        )
-                        if 'error' in result:
-                            return result
-
-                        # Capture references for RTStruct to link back.
-                        ct_series_uid_for_struct = image_series_uid
-                        ct_sop_class_uid_for_struct = result.get('sop_class_uid')
-                        ct_sop_instance_uids_for_struct = list(result.get('sop_instance_uids') or [])
-                        # The slices are written; drop the artifact copy so it
-                        # does not stay alive through the DRR and dose stages.
-                        hu_array_to_export = None
-
-                    if export_drr:
-                        write_start = phase_start + slot * type_span
-                        progress_start = write_start if export_image_series else write_start + type_span * 0.45
-                        slot += 1
-                        drr_volume = hu_array
-                        if dicom_modality == "MR":
-                            # MR intensities are signal, not attenuation, and the
-                            # MR background (0) would read as water. Re-voxelize
-                            # with CT numbers and an air background for the DRR,
-                            # releasing the MR grid first so only one is held.
-                            hu_array = drr_volume = None
-                            drr_volume, _drr_origin, _drr_dims = yield from _run_subtask(
-                                voxelize_objects_to_hu_iter(
-                                    ct_objects,
-                                    voxel_size=voxel_size_m,
-                                    padding=0,
-                                    bbox_override=padded_bounds,
-                                    apply_modifiers=apply_modifiers,
-                                    depsgraph=depsgraph,
-                                    background_value=AIR_DENSITY,
-                                    prepared=prepared_geometry,
-                                    allow_empty=num_phases > 1,
-                                    value_for_object=_drr_hu_for_mr_export,
-                                    use_object_priority=ui_feature_visible(props, UI_FEATURE_OBJECT_PRIORITY),
-                                ),
-                                progress_start,
-                                progress_start + (write_start + type_span - progress_start) * 0.5,
-                            )
-                            progress_start += (write_start + type_span - progress_start) * 0.5
-                        drr_series_uid = shared_constants.generate_uid()
-                        projection_image, projection_metadata = yield from _run_subtask(
-                            generate_drr_from_hu_volume_iter(
-                                drr_volume,
-                                voxel_size_m,
-                                origin,
-                                context.scene,
-                                camera_obj,
-                                resolution_scale=get_float_prop(props, "drr_resolution_scale", 1.0),
-                                # Percentile auto-windowing varies per image;
-                                # use the fixed physical mapping for 4D so
-                                # intensities are comparable across phases.
-                                fixed_normalization=num_phases > 1,
-                                water_attenuation_coefficient_m_inv=get_float_prop(
-                                    props,
-                                    "drr_water_attenuation_m_inv",
-                                    20.0,
-                                ),
-                            ),
-                            progress_start,
-                            write_start + type_span,
-                        )
-                        filename = (
-                            f"Phase_{phase_index:03d}_DRR.dcm"
-                            if num_phases > 1 else
-                            "DRR_Image_0001.dcm"
-                        )
-                        drr_description = describe(
-                            "" if "DRR" in series_description_base.upper() else " - DRR"
-                        )
-                        result = export_projection_to_dicom(
-                            projection_image,
-                            output_dir,
-                            filename=filename,
-                            patient_name=props.patient_name,
-                            patient_id=props.patient_id,
-                            patient_sex=props.patient_sex,
-                            patient_birth_date=getattr(props, "patient_birth_date", ""),
-                            patient_position=props.patient_position,
-                            series_description=drr_description,
-                            study_id=getattr(props, "study_id", "1"),
-                            accession_number=getattr(props, "accession_number", "1"),
-                            study_datetime=config['study_datetime'],
-                            pixel_spacing_mm=projection_metadata.get("pixel_spacing_mm"),
-                            image_position_patient=projection_metadata.get("image_position_patient"),
-                            image_orientation_patient=projection_metadata.get("image_orientation_patient"),
-                            study_instance_uid=study_uid,
-                            frame_of_reference_uid=frame_of_ref_uid,
-                            series_instance_uid=drr_series_uid,
-                            series_number=phase_index + (len(frames) if export_image_series else 0),
-                            instance_number=1,
-                            number_of_temporal_positions=num_phases if num_phases > 1 else None,
-                            temporal_position_index=phase_index if num_phases > 1 else None,
-                            temporal_position_identifier=phase_index if num_phases > 1 else None,
-                            derivation_description=(
-                                "Synthetic monoenergetic DRR from Blender geometry; "
-                                f"water attenuation coefficient "
-                                f"{projection_metadata['water_attenuation_coefficient_m_inv']:.6g} m^-1"
-                            ),
-                        )
-                        if 'error' in result:
-                            return result
-                        projection_image = drr_volume = None
-
-                    # Release the image grid before the dose stage: the peak
-                    # memory estimate treats the image and dose stages as
-                    # separate high-water marks, not one on top of the other.
-                    hu_array = None
-
-                # ----------------------------------------------------------
-                # RT Dose export
-                # ----------------------------------------------------------
-                if export_rtdose and dose_objects:
-                    t_start = phase_start + slot * type_span
-                    slot += 1
-
-                    dose_messages: list[str] = []
-                    dose_array, dose_origin, _dose_dims = yield from _run_subtask(
-                        voxelize_objects_to_dose_iter(
-                            dose_objects,
-                            voxel_size=voxel_size_m,
-                            padding=0,
-                            bbox_override=padded_bounds,
-                            apply_modifiers=apply_modifiers,
-                            depsgraph=depsgraph,
-                            accumulate=getattr(props, "dose_accumulation", "SUM") == "SUM",
-                            messages=dose_messages,
-                            prepared=prepared_geometry,
-                            allow_empty=num_phases > 1,
-                        ),
-                        t_start,
-                        t_start + type_span * 0.9,
-                    )
-                    for message in dose_messages:
-                        self.report({'WARNING'}, f"Frame {frame}: {message}")
-
-                    dose_series_uid = shared_constants.generate_uid()
-                    result = export_rtdose_to_dicom(
-                        dose_array,
-                        voxel_size_m,
-                        dose_origin,
-                        output_dir,
-                        patient_name=props.patient_name,
-                        patient_id=props.patient_id,
-                        patient_sex=props.patient_sex,
-                        patient_birth_date=getattr(props, "patient_birth_date", ""),
-                        patient_position=props.patient_position,
-                        series_description=describe(" - RT Dose"),
-                        dose_type=getattr(props, "dose_type", "PHYSICAL"),
-                        dose_summation_type=getattr(props, "dose_summation_type", "PLAN"),
-                        study_id=getattr(props, "study_id", "1"),
-                        accession_number=getattr(props, "accession_number", "1"),
-                        study_datetime=config['study_datetime'],
-                        study_instance_uid=study_uid,
-                        frame_of_reference_uid=frame_of_ref_uid,
-                        series_instance_uid=dose_series_uid,
-                        series_number=phase_index + len(frames) * (int(export_image_series) + int(export_drr)),
-                        phase_index=phase_index if num_phases > 1 else None,
-                        derivation_description=(
-                            "Synthetic plan-level RT Dose voxelized from Blender geometry"
-                        ),
-                    )
-                    if 'error' in result:
-                        return result
-                    # Do not carry this phase's dose grid into the next phase.
-                    dose_array = None
-
-                # ----------------------------------------------------------
-                # RT Structure Set export
-                # ----------------------------------------------------------
-                if export_rtstruct and struct_objects:
-                    t_start = phase_start + slot * type_span
-                    slot += 1
-
-                    struct_series_uid = shared_constants.generate_uid()
-                    # bbox_min for RTSTRUCT uses the padded grid origin:
-                    # padded_bounds = (min_x, max_x, min_y, max_y, min_z, max_z)
-                    struct_bbox_min = Vector((padded_bounds[0], padded_bounds[2], padded_bounds[4]))
-                    result = yield from _run_subtask(
-                        export_rtstruct_to_dicom_iter(
-                            struct_objects,
-                            bbox_min=struct_bbox_min,
-                            voxel_size=voxel_size_m,
-                            n_slices=estimated_depth,
-                            output_dir=output_dir,
-                            depsgraph=depsgraph,
-                            patient_name=props.patient_name,
-                            patient_id=props.patient_id,
-                            patient_sex=props.patient_sex,
-                            patient_birth_date=getattr(props, "patient_birth_date", ""),
-                            series_description=describe(" - RT Structure"),
-                            study_id=getattr(props, "study_id", "1"),
-                            accession_number=getattr(props, "accession_number", "1"),
-                            study_datetime=config['study_datetime'],
-                            apply_modifiers=apply_modifiers,
-                            study_instance_uid=study_uid,
-                            frame_of_reference_uid=frame_of_ref_uid,
-                            series_instance_uid=struct_series_uid,
-                            series_number=phase_index + len(frames) * (
-                                int(export_image_series) + int(export_drr) + int(export_rtdose)
-                            ),
-                            phase_index=phase_index if num_phases > 1 else None,
-                            referenced_ct_series_instance_uid=ct_series_uid_for_struct,
-                            referenced_ct_sop_class_uid=ct_sop_class_uid_for_struct,
-                            referenced_ct_sop_instance_uids=ct_sop_instance_uids_for_struct,
-                            derivation_description=(
-                                "Synthetic RT Structure Set contoured from Blender geometry"
-                            ),
-                        ),
-                        t_start,
-                        t_start + type_span,
-                    )
-                    if 'error' in result:
-                        return result
-                    for warning in result.get('warnings') or []:
-                        self.report({'WARNING'}, warning)
-
-                yield phase_end
+        except _ExportError as exc:
+            return {'error': str(exc)}
         finally:
-            context.scene.frame_set(saved_frame, subframe=saved_subframe)
+            scene.frame_set(saved_frame, subframe=saved_subframe)
 
-        return {'success': f"Successfully exported {num_phases} phase(s) [{types_label}] to {final_output_dir}"}
+        return {
+            'success': f"Successfully exported {num_phases} phase(s) [{types_label}] to {config['final_output_dir']}"
+        }
 
 
 __all__ = ["DICOMATOR_OT_export_dicom"]

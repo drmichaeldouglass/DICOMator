@@ -150,3 +150,51 @@ def test_detector_size_truncates_like_the_blender_render():
     scene = NS(render=NS(resolution_x=1923, resolution_y=1081, resolution_percentage=50))
     assert drr.resolve_drr_detector_size(scene) == (961, 540)
     assert drr.resolve_drr_detector_size(scene, resolution_scale=2.0) == (1922, 1080)
+
+
+def _exact(volume, origins, directions, voxel):
+    origins, directions = np.asarray(origins, float), np.asarray(directions, float)
+    directions = directions / np.linalg.norm(directions, axis=1, keepdims=True)
+    low, voxel = np.zeros(3), np.asarray(voxel, float)
+    entry, exit_, valid = drr._ray_box_intersections(origins, directions, low, low + volume.shape * voxel)
+    result = np.zeros(len(origins))
+    result[valid] = drr._exact_line_integrals(
+        volume, origins[valid], directions[valid], entry[valid], exit_[valid], low, voxel
+    )
+    return result
+
+
+def test_thin_plate_attenuation_is_exact_at_every_angle():
+    """A one-voxel plate attenuates by thickness / cos(angle), never by a whole step more or less."""
+    volume = np.zeros((60, 60, 20), dtype=np.float32)
+    volume[:, :, 10] = 20.0
+    voxel = (0.001, 0.001, 0.001)
+    angles = np.radians(np.linspace(-60, 60, 97))
+    directions = np.stack([np.sin(angles), np.zeros_like(angles), -np.cos(angles)], axis=1)
+    origins = np.array([0.0303, 0.0304, 0.0105]) - directions * 0.5
+    np.testing.assert_allclose(_exact(volume, origins, directions, voxel), 0.02 / np.cos(angles), rtol=1e-6)
+
+
+def test_exact_path_matches_an_independent_sorted_plane_calculation():
+    rng = np.random.default_rng(1)
+    shape, voxel = np.array((9, 7, 5)), np.array((0.002, 0.003, 0.004))
+    volume = rng.random(shape).astype(np.float32)
+    extent = shape * voxel
+    targets = rng.random((300, 3)) * extent
+    directions = rng.normal(size=(300, 3))
+    directions[:60, 0] = 0  # Include rays parallel to one and two axes.
+    directions[:30, 1] = 0
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    origins = targets - directions * 0.2
+    expected = []
+    for origin, direction in zip(origins, directions):
+        cuts = [
+            (np.arange(n + 1) * v - o) / d
+            for n, v, o, d in zip(shape, voxel, origin, direction) if d
+        ]
+        cuts = np.sort(np.concatenate(cuts))
+        middles = origin + direction * ((cuts[1:] + cuts[:-1]) / 2)[:, None]
+        index = np.floor(middles / voxel).astype(int)
+        inside = np.all((index >= 0) & (index < shape), axis=1)
+        expected.append(np.sum(np.diff(cuts)[inside] * volume[tuple(index[inside].T)]))
+    np.testing.assert_allclose(_exact(volume, origins, directions, voxel), expected, rtol=1e-6)

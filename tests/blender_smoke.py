@@ -361,6 +361,14 @@ def _assert_marker_bound_drr_export() -> None:
             assert np.count_nonzero(a.pixel_array) > np.count_nonzero(b.pixel_array)
             assert a.WindowCenter == b.WindowCenter and a.WindowWidth == b.WindowWidth
             assert scene.frame_current == 1 and scene.camera == scene.timeline_markers["1"].camera
+            # Two perspective phases give one warning, not one per phase.
+            for marker in scene.timeline_markers:
+                marker.camera.data.type = 'PERSP'
+            props.export_directory = str(Path(parent) / "perspective")
+            messages = []
+            outcome = _run_operator(scene, [cube], report=lambda level, text: messages.append(text))
+            assert "success" in outcome, outcome
+            assert sum("Perspective DRRs omit" in text for text in messages) == 1, messages
     finally:
         DICOMator.unregister()
 

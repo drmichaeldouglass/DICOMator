@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import datetime
 from typing import Callable, Generator, Optional, Sequence
 
 import numpy as np
@@ -17,16 +16,22 @@ from .constants import (
     MIN_HU_VALUE,
     MODALITY_MRI_T1,
     MR_SEQUENCE_PARAMETERS,
-    apply_synthetic_metadata,
     format_ds,
     format_ds_sequence,
-    normalize_dicom_date,
     resolve_positive_voxel_size,
     truncate_lo,
-    truncate_pn,
-    truncate_sh,
     validate_dicom_pixel_size,
     validate_numeric_array,
+)
+from .dicom_common import (
+    StudyDetails,
+    new_dicom_dataset,
+    resolve_study_details,
+    write_frame_of_reference,
+    write_patient_and_study,
+    write_series,
+    write_temporal_position,
+    write_virtual_equipment,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -88,28 +93,100 @@ def export_voxel_grid_to_dicom(
             progress_callback(current, total)
 
 
+def _encode_voxel_grid(
+    source_grid: np.ndarray, modality: str, direct_hu: bool, pet_units: str, pet_duration_s: float,
+) -> tuple[np.ndarray, str, float]:
+    """Return ``(stored values, rescale slope, PET peak)`` for one image series."""
+    if modality == "PT":
+        if pet_units not in {"CNTS", "BQML", "GML"} or source_grid.min() < 0:
+            raise ValueError("Expected nonnegative PET data in CNTS, BQML or GML")
+        if not 0.001 <= pet_duration_s <= 86400:
+            raise ValueError("Invalid PET acquisition duration")
+        slope = "1"
+        peak = float(source_grid.max())
+        fractional = source_grid.dtype.kind == "f" and np.any(source_grid != np.rint(source_grid))
+        if peak and (peak > 65535 or pet_units != "CNTS" or fractional):
+            slope = format_ds(peak / 65535)
+            if float(slope) <= 0:
+                raise ValueError("PET scale is too small")
+        encoded = np.rint(source_grid.astype(np.float64) / float(slope))
+        return np.clip(encoded, 0, 65535).astype("<u2"), slope, peak
+    if modality == "MR":
+        if source_grid.max() > 65535:
+            raise ValueError("MR magnitude exceeds the unsigned 16-bit range")
+        return source_grid, "1", 0.0  # Convert one MR slice at a time to bound peak memory.
+    if direct_hu:
+        # Clip before casting so values outside int16 cannot wrap around.
+        clipped = np.clip(source_grid, MIN_HU_VALUE, MAX_HU_VALUE)
+        if np.issubdtype(clipped.dtype, np.floating):
+            np.rint(clipped, out=clipped)
+        return clipped.astype(np.int16, copy=False), "1", 0.0
+    occupancy = np.where(source_grid > 0, DEFAULT_DENSITY, AIR_DENSITY)
+    return occupancy.astype(np.int16, copy=False), "1", 0.0
+
+
+def _write_mr_acquisition(dataset, mr_weighting: Optional[str]) -> None:
+    """Write MR Image module (PS3.3 C.8.3.1) Type 1/2 attributes.
+
+    Spin-echo parameters representative of the selected weighting preset make
+    the metadata match the intensities.
+    """
+    sequence = MR_SEQUENCE_PARAMETERS.get(mr_weighting, MR_SEQUENCE_PARAMETERS[MODALITY_MRI_T1])
+    dataset.ScanningSequence = {"FLAIR": ["IR", "SE"], "DWI": ["EP", "SE"]}.get(mr_weighting, "SE")
+    if mr_weighting == "FLAIR":
+        dataset.InversionTime = "2500"
+    if mr_weighting in {"FLAIR", "DWI", "T1C"}:
+        dataset.ProtocolName = f"Synthetic {mr_weighting} contrast"
+    dataset.SequenceVariant = sequence['SequenceVariant']
+    dataset.ScanOptions = ''
+    dataset.MRAcquisitionType = '3D'
+    dataset.RepetitionTime = sequence['RepetitionTime']
+    dataset.EchoTime = sequence['EchoTime']
+    dataset.EchoTrainLength = sequence['EchoTrainLength']
+    dataset.EchoNumbers = '1'
+    dataset.ImagedNucleus = '1H'
+    dataset.MagneticFieldStrength = '1.5'
+
+
+def _write_pet_image(
+    dataset, *, units: str, duration_s: float, slope: str, peak: float, image_index: int, num_slices: int,
+) -> None:
+    """Write the PET Series, Isotope and Image module attributes."""
+    dataset.ImageType = ["DERIVED", "PRIMARY"]
+    dataset.SeriesType = ["STATIC", "IMAGE"]
+    dataset.Units = units
+    if units == "GML":
+        dataset.SUVType = "BW"
+    dataset.CollimatorType = "NONE"
+    dataset.PatientOrientationCodeSequence = []
+    dataset.PatientGantryRelationshipCodeSequence = []
+    dataset.CountsSource = "EMISSION"
+    dataset.NumberOfSlices = num_slices
+    dataset.ImageIndex = image_index
+    dataset.DecayCorrection = "NONE"
+    dataset.CorrectedImage = ""
+    dataset.RadiopharmaceuticalInformationSequence = []
+    dataset.FrameReferenceTime = "0"
+    dataset.ActualFrameDuration = round(1000 * duration_s)
+    dataset.RescaleIntercept = "0"
+    dataset.RescaleSlope = slope
+    dataset.WindowCenter = format_ds(peak / 2)
+    dataset.WindowWidth = format_ds(max(1.0, peak))
+
+
 def export_voxel_grid_to_dicom_iter(
     voxel_grid: np.ndarray,
     voxel_size: Sequence[float] | float,
     output_dir: str,
     bbox_min: Vector,
     *,
-    patient_name: str = "Anonymous",
-    patient_id: str = "12345678",
-    patient_sex: str = "M",
-    patient_birth_date: str = "",
+    study: Optional[StudyDetails] = None,
     series_description: str = "CT Series from DICOMator",
     direct_hu: bool = False,
-    patient_position: str = "HFS",
     dicom_modality: str = "CT",
     pet_units: str = "CNTS",
     pet_duration_s: float = 1.0,
     mr_weighting: Optional[str] = None,
-    study_id: str = "1",
-    accession_number: str = "1",
-    study_datetime: Optional[datetime] = None,
-    study_instance_uid: Optional[str] = None,
-    frame_of_reference_uid: Optional[str] = None,
     series_instance_uid: Optional[str] = None,
     series_number: int = 1,
     temporal_position_identifier: Optional[int] = None,
@@ -117,6 +194,7 @@ def export_voxel_grid_to_dicom_iter(
     phase_index: Optional[int] = None,
     temporal_position_index: Optional[int] = None,
     derivation_description: Optional[str] = None,
+    **study_fields,
 ) -> ExportGenerator:
     """Export ``voxel_grid`` to DICOM slices, yielding per-slice progress.
 
@@ -127,15 +205,14 @@ def export_voxel_grid_to_dicom_iter(
     units (CNTS, BQML or body-weight SUV in GML) with series-wide scaling.
     ``mr_weighting`` selects the emitted MR acquisition parameters (TR/TE,
     echo train) so the metadata matches the T1/T2 intensity preset;
-    ``study_datetime`` lets callers share one timestamp across co-exported
-    series so Study/Series/Content times agree between objects.
+    ``study`` holds the patient, study and frame of reference to share with
+    co-exported objects. Its fields may also be given as keyword arguments.
     """
     if not shared_constants.ensure_pydicom_available():
         return {'error': 'pydicom not available'}
 
+    study = resolve_study_details(study, study_fields)
     pydicom = shared_constants.pydicom
-    Dataset = shared_constants.Dataset
-    FileDataset = shared_constants.FileDataset
     generate_uid = shared_constants.generate_uid
 
     modality = str(dicom_modality or "CT").upper()
@@ -153,63 +230,19 @@ def export_voxel_grid_to_dicom_iter(
     except (AttributeError, TypeError, ValueError, OSError) as exc:
         return {'error': str(exc)}
 
-    current_datetime = study_datetime or datetime.now()
-    date_str = current_datetime.strftime('%Y%m%d')
-    time_str = current_datetime.strftime('%H%M%S.%f')
-
     num_slices = source_grid.shape[2]
-    slope = "1"
-    if modality == "PT":
-        if pet_units not in {"CNTS", "BQML", "GML"} or source_grid.min() < 0:
-            return {"error": "Expected nonnegative PET data in CNTS, BQML or GML"}
-        if not 0.001 <= pet_duration_s <= 86400:
-            return {"error": "Invalid PET acquisition duration"}
-        peak = float(source_grid.max())
-        fractional = source_grid.dtype.kind == "f" and np.any(source_grid != np.rint(source_grid))
-        if peak and (peak > 65535 or pet_units != "CNTS" or fractional):
-            slope = format_ds(peak / 65535)
-            if float(slope) <= 0:
-                return {"error": "PET scale is too small"}
-        encoded = np.rint(source_grid.astype(np.float64) / float(slope))
-        hu_grid = np.clip(encoded, 0, 65535).astype("<u2")
-        del encoded
-    elif modality == "MR":
-        if source_grid.max() > 65535:
-            return {"error": "MR magnitude exceeds the unsigned 16-bit range"}
-        hu_grid = source_grid  # Convert one MR slice at a time to bound peak memory.
-    elif direct_hu:
-        # Clip before casting so values outside int16 cannot wrap around.
-        clipped = np.clip(source_grid, MIN_HU_VALUE, MAX_HU_VALUE)
-        if np.issubdtype(clipped.dtype, np.floating):
-            np.rint(clipped, out=clipped)
-        hu_grid = clipped.astype(np.int16, copy=False)
-        del clipped
-    else:
-        hu_grid = np.where(source_grid > 0, DEFAULT_DENSITY, AIR_DENSITY).astype(
-            np.int16, copy=False
-        )
+    try:
+        stored_grid, slope, peak = _encode_voxel_grid(source_grid, modality, direct_hu, pet_units, pet_duration_s)
+    except ValueError as exc:
+        return {'error': str(exc)}
     vx_mm, vy_mm, vz_mm = vx_m * 1000.0, vy_m * 1000.0, vz_m * 1000.0
 
     # Plain floats: a mathutils.Vector is single precision, which misplaces
     # images by over 0.0001 mm once they are a few metres from the origin.
     min_x_mm, min_y_mm, min_z_mm = (component * 1000.0 for component in bbox_components)
 
-    study_instance_uid = study_instance_uid or generate_uid()
-    frame_of_reference_uid = frame_of_reference_uid or generate_uid()
     series_instance_uid = series_instance_uid or generate_uid()
-
-    common_metadata = {
-        'study_instance_uid': study_instance_uid,
-        'frame_of_reference_uid': frame_of_reference_uid,
-        'series_instance_uid': series_instance_uid,
-        'series_number': series_number,
-        'series_description': truncate_lo(series_description, "DICOMator Export"),
-        'patient_name': truncate_pn(patient_name, "Anonymous"),
-        'patient_id': truncate_lo(patient_id, "12345678"),
-        'patient_sex': patient_sex,
-        'date_str': date_str,
-        'time_str': time_str,
-    }
+    derivation = derivation_description or f"Synthetic {modality} image voxelized from Blender geometry"
 
     slice_sop_instance_uids: list[str] = []
     storage_uid = {
@@ -219,94 +252,49 @@ def export_voxel_grid_to_dicom_iter(
     }[modality]
 
     for index in range(num_slices):
-        slice_data = hu_grid[:, :, index]
+        slice_data = stored_grid[:, :, index]
         try:
-            file_meta = Dataset()
-            file_meta.MediaStorageSOPClassUID = storage_uid
             sop_instance_uid = generate_uid()
-            file_meta.MediaStorageSOPInstanceUID = sop_instance_uid
             slice_sop_instance_uids.append(sop_instance_uid)
-            file_meta.ImplementationClassUID = pydicom.uid.PYDICOM_IMPLEMENTATION_UID
-            file_meta.TransferSyntaxUID = pydicom.uid.ExplicitVRLittleEndian
-
-            dataset = FileDataset(None, {}, file_meta=file_meta, preamble=b"\0" * 128)
+            dataset = new_dicom_dataset(storage_uid, sop_instance_uid, derivation)
             dataset.ImageType = (
                 ['DERIVED', 'PRIMARY', 'AXIAL']
                 if modality == "CT"
                 else ['DERIVED', 'PRIMARY', 'OTHER']
             )
-            dataset.SOPClassUID = file_meta.MediaStorageSOPClassUID
-            dataset.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
-            apply_synthetic_metadata(
+            write_patient_and_study(dataset, study)
+            dataset.PatientPosition = str(study.patient_position)
+            write_frame_of_reference(dataset, study)
+            write_series(
                 dataset,
-                derivation_description
-                or f"Synthetic {modality} image voxelized from Blender geometry",
+                study,
+                modality=modality,
+                series_instance_uid=series_instance_uid,
+                series_number=series_number,
+                description=truncate_lo(series_description, "DICOMator Export"),
+            )
+            write_temporal_position(
+                dataset,
+                identifier=temporal_position_identifier,
+                index=temporal_position_index,
+                count=number_of_temporal_positions,
             )
 
-            dataset.PatientName = common_metadata['patient_name']
-            dataset.PatientID = common_metadata['patient_id']
-            dataset.PatientBirthDate = normalize_dicom_date(patient_birth_date)
-            dataset.PatientSex = common_metadata['patient_sex']
-            dataset.PatientPosition = str(patient_position)
-
-            dataset.StudyInstanceUID = common_metadata['study_instance_uid']
-            dataset.FrameOfReferenceUID = common_metadata['frame_of_reference_uid']
-            dataset.PositionReferenceIndicator = ''
-            dataset.StudyID = truncate_sh(study_id, '1')
-            dataset.AccessionNumber = truncate_sh(accession_number, '1')
-            dataset.StudyDate = common_metadata['date_str']
-            dataset.StudyTime = common_metadata['time_str']
-            dataset.ReferringPhysicianName = ''
-
-            dataset.SeriesInstanceUID = common_metadata['series_instance_uid']
-            dataset.SeriesNumber = common_metadata['series_number']
-            dataset.SeriesDescription = common_metadata['series_description']
-            dataset.SeriesDate = common_metadata['date_str']
-            dataset.SeriesTime = common_metadata['time_str']
-
-            if number_of_temporal_positions is not None:
-                dataset.NumberOfTemporalPositions = int(number_of_temporal_positions)
-            if temporal_position_index is not None:
-                dataset.TemporalPositionIndex = int(temporal_position_index)
-            if temporal_position_identifier is not None:
-                dataset.TemporalPositionIdentifier = int(temporal_position_identifier)
-
-            dataset.Modality = modality
             if modality == "CT":
                 # KVP is Type 2 in the CT Image module (PS3.3 C.8.2.1);
                 # validators flag its absence. 120 kVp is a typical setting.
                 dataset.KVP = '120'
-            if modality == "MR":
-                # MR Image module (PS3.3 C.8.3.1) Type 1/2 attributes using
-                # spin-echo parameters representative of the selected T1/T2
-                # weighting preset so the metadata matches the intensities.
-                sequence = MR_SEQUENCE_PARAMETERS.get(
-                    mr_weighting, MR_SEQUENCE_PARAMETERS[MODALITY_MRI_T1]
-                )
-                dataset.ScanningSequence = {"FLAIR": ["IR","SE"], "DWI": ["EP","SE"]}.get(mr_weighting,"SE")
-                if mr_weighting == "FLAIR":
-                    dataset.InversionTime = "2500"
-                if mr_weighting in {"FLAIR","DWI","T1C"}:
-                    dataset.ProtocolName = f"Synthetic {mr_weighting} contrast"
-                dataset.SequenceVariant = sequence['SequenceVariant']
-                dataset.ScanOptions = ''
-                dataset.MRAcquisitionType = '3D'
-                dataset.RepetitionTime = sequence['RepetitionTime']
-                dataset.EchoTime = sequence['EchoTime']
-                dataset.EchoTrainLength = sequence['EchoTrainLength']
-                dataset.EchoNumbers = '1'
-                dataset.ImagedNucleus = '1H'
-                dataset.MagneticFieldStrength = '1.5'
-            dataset.Manufacturer = 'DICOMator'
+            elif modality == "MR":
+                _write_mr_acquisition(dataset, mr_weighting)
             dataset.InstitutionName = 'Virtual Hospital'
             dataset.StationName = 'Blender'
 
             dataset.InstanceNumber = index + 1
             dataset.AcquisitionNumber = int(phase_index or 1)
-            dataset.ContentDate = common_metadata['date_str']
-            dataset.ContentTime = common_metadata['time_str']
-            dataset.AcquisitionDate = common_metadata['date_str']
-            dataset.AcquisitionTime = common_metadata['time_str']
+            dataset.ContentDate = study.date_str
+            dataset.ContentTime = study.time_str
+            dataset.AcquisitionDate = study.date_str
+            dataset.AcquisitionTime = study.time_str
 
             # Per DICOM PS3.3 C.7.6.2.1.1, ImagePositionPatient is the center
             # of the first transmitted voxel, not the grid corner.
@@ -343,26 +331,15 @@ def export_voxel_grid_to_dicom_iter(
                 dataset.RescaleSlope = format_ds(1.0)
                 dataset.RescaleType = 'HU'
             if modality == "PT":
-                dataset.ImageType = ["DERIVED", "PRIMARY"]
-                dataset.SeriesType = ["STATIC", "IMAGE"]
-                dataset.Units = pet_units
-                if pet_units == "GML":
-                    dataset.SUVType = "BW"
-                dataset.CollimatorType = "NONE"
-                dataset.PatientOrientationCodeSequence = []
-                dataset.PatientGantryRelationshipCodeSequence = []
-                dataset.CountsSource = "EMISSION"
-                dataset.NumberOfSlices = num_slices
-                dataset.ImageIndex = index + 1
-                dataset.DecayCorrection = "NONE"
-                dataset.CorrectedImage = ""
-                dataset.RadiopharmaceuticalInformationSequence = []
-                dataset.FrameReferenceTime = "0"
-                dataset.ActualFrameDuration = round(1000 * pet_duration_s)
-                dataset.RescaleIntercept = "0"
-                dataset.RescaleSlope = slope
-                dataset.WindowCenter = format_ds(peak / 2)
-                dataset.WindowWidth = format_ds(max(1.0, peak))
+                _write_pet_image(
+                    dataset,
+                    units=pet_units,
+                    duration_s=pet_duration_s,
+                    slope=slope,
+                    peak=peak,
+                    image_index=index + 1,
+                    num_slices=num_slices,
+                )
             elif modality == "MR":
                 dataset.WindowCenter = 128
                 dataset.WindowWidth = 256
@@ -398,20 +375,11 @@ def export_projection_to_dicom(
     output_dir: str,
     *,
     filename: str = "DRR_Image_0001.dcm",
-    patient_name: str = "Anonymous",
-    patient_id: str = "12345678",
-    patient_sex: str = "M",
-    patient_birth_date: str = "",
-    patient_position: str = "HFS",
+    study: Optional[StudyDetails] = None,
     series_description: str = "DRR from DICOMator",
-    study_id: str = "1",
-    accession_number: str = "1",
-    study_datetime: Optional[datetime] = None,
     pixel_spacing_mm: Optional[Sequence[float]] = None,
     image_position_patient: Optional[Sequence[float]] = None,
     image_orientation_patient: Optional[Sequence[float]] = None,
-    study_instance_uid: Optional[str] = None,
-    frame_of_reference_uid: Optional[str] = None,
     series_instance_uid: Optional[str] = None,
     series_number: int = 1,
     instance_number: int = 1,
@@ -419,15 +387,18 @@ def export_projection_to_dicom(
     temporal_position_index: Optional[int] = None,
     number_of_temporal_positions: Optional[int] = None,
     derivation_description: Optional[str] = None,
+    **study_fields,
 ) -> dict[str, str]:
-    """Export a single DRR projection image to DICOM secondary capture."""
+    """Export a single DRR projection image to DICOM secondary capture.
+
+    ``study`` is described in :func:`export_voxel_grid_to_dicom_iter`.
+    """
 
     if not shared_constants.ensure_pydicom_available():
         return {'error': 'pydicom not available'}
 
+    study = resolve_study_details(study, study_fields)
     pydicom = shared_constants.pydicom
-    Dataset = shared_constants.Dataset
-    FileDataset = shared_constants.FileDataset
     generate_uid = shared_constants.generate_uid
 
     try:
@@ -468,72 +439,42 @@ def export_projection_to_dicom(
     if image_2d.dtype != np.uint16:
         image_2d = np.clip(image_2d, 0, 65535).astype(np.uint16, copy=False)
 
-    current_datetime = study_datetime or datetime.now()
-    date_str = current_datetime.strftime('%Y%m%d')
-    time_str = current_datetime.strftime('%H%M%S.%f')
-
-    study_instance_uid = study_instance_uid or generate_uid()
-    frame_of_reference_uid = frame_of_reference_uid or generate_uid()
     series_instance_uid = series_instance_uid or generate_uid()
 
     try:
-        file_meta = Dataset()
-        file_meta.MediaStorageSOPClassUID = pydicom.uid.SecondaryCaptureImageStorage
-        file_meta.MediaStorageSOPInstanceUID = generate_uid()
-        file_meta.ImplementationClassUID = pydicom.uid.PYDICOM_IMPLEMENTATION_UID
-        file_meta.TransferSyntaxUID = pydicom.uid.ExplicitVRLittleEndian
-
-        dataset = FileDataset(None, {}, file_meta=file_meta, preamble=b"\0" * 128)
-        dataset.SOPClassUID = file_meta.MediaStorageSOPClassUID
-        dataset.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
+        dataset = new_dicom_dataset(
+            pydicom.uid.SecondaryCaptureImageStorage,
+            generate_uid(),
+            derivation_description or 'Digital radiograph reconstruction from voxelized Blender geometry',
+        )
         dataset.ImageType = ['DERIVED', 'PRIMARY', 'DRR']
         dataset.ConversionType = 'SYN'
-        apply_synthetic_metadata(
+        write_patient_and_study(dataset, study)
+        dataset.PatientPosition = str(study.patient_position)
+        write_frame_of_reference(dataset, study)
+        write_series(
             dataset,
-            derivation_description
-            or 'Digital radiograph reconstruction from voxelized Blender geometry',
+            study,
+            modality='OT',
+            series_instance_uid=series_instance_uid,
+            series_number=series_number,
+            description=truncate_lo(series_description, "DRR from DICOMator"),
         )
-
-        dataset.PatientName = truncate_pn(patient_name, "Anonymous")
-        dataset.PatientID = truncate_lo(patient_id, "12345678")
-        dataset.PatientBirthDate = normalize_dicom_date(patient_birth_date)
-        dataset.PatientSex = patient_sex
-        dataset.PatientPosition = str(patient_position)
-
-        dataset.StudyInstanceUID = study_instance_uid
-        dataset.FrameOfReferenceUID = frame_of_reference_uid
-        dataset.PositionReferenceIndicator = ''
-        dataset.StudyID = truncate_sh(study_id, '1')
-        dataset.AccessionNumber = truncate_sh(accession_number, '1')
-        dataset.StudyDate = date_str
-        dataset.StudyTime = time_str
-        dataset.ReferringPhysicianName = ''
-
-        dataset.SeriesInstanceUID = series_instance_uid
-        dataset.SeriesNumber = int(series_number)
-        dataset.SeriesDescription = truncate_lo(series_description, "DRR from DICOMator")
-        dataset.SeriesDate = date_str
-        dataset.SeriesTime = time_str
-
-        if number_of_temporal_positions is not None:
-            dataset.NumberOfTemporalPositions = int(number_of_temporal_positions)
-        if temporal_position_index is not None:
-            dataset.TemporalPositionIndex = int(temporal_position_index)
-        if temporal_position_identifier is not None:
-            dataset.TemporalPositionIdentifier = int(temporal_position_identifier)
-
-        dataset.Modality = 'OT'
-        dataset.Manufacturer = 'DICOMator'
-        dataset.InstitutionName = 'Virtual Hospital'
-        dataset.StationName = 'Blender'
+        write_virtual_equipment(dataset)
+        write_temporal_position(
+            dataset,
+            identifier=temporal_position_identifier,
+            index=temporal_position_index,
+            count=number_of_temporal_positions,
+        )
         dataset.BurnedInAnnotation = 'NO'
 
         dataset.InstanceNumber = int(instance_number)
         dataset.AcquisitionNumber = int(temporal_position_identifier or 1)
-        dataset.ContentDate = date_str
-        dataset.ContentTime = time_str
-        dataset.AcquisitionDate = date_str
-        dataset.AcquisitionTime = time_str
+        dataset.ContentDate = study.date_str
+        dataset.ContentTime = study.time_str
+        dataset.AcquisitionDate = study.date_str
+        dataset.AcquisitionTime = study.time_str
 
         if position is not None:
             dataset.ImagePositionPatient = format_ds_sequence(position)
