@@ -31,6 +31,7 @@ from .dicom_common import (
     write_patient_and_study,
     write_series,
     write_temporal_position,
+    validate_temporal_position,
     write_virtual_equipment,
 )
 
@@ -117,7 +118,11 @@ def _encode_voxel_grid(
         return source_grid, "1", 0.0  # Convert one MR slice at a time to bound peak memory.
     if direct_hu:
         # Clip before casting so values outside int16 cannot wrap around.
-        clipped = np.clip(source_grid, MIN_HU_VALUE, MAX_HU_VALUE)
+        lower, upper = MIN_HU_VALUE, MAX_HU_VALUE
+        if source_grid.dtype.kind in "iu":
+            limits = np.iinfo(source_grid.dtype)
+            lower, upper = max(lower, limits.min), min(upper, limits.max)
+        clipped = np.clip(source_grid, lower, upper)
         if np.issubdtype(clipped.dtype, np.floating):
             np.rint(clipped, out=clipped)
         return clipped.astype(np.int16, copy=False), "1", 0.0
@@ -211,7 +216,13 @@ def export_voxel_grid_to_dicom_iter(
     if not shared_constants.ensure_pydicom_available():
         return {'error': 'pydicom not available'}
 
-    study = resolve_study_details(study, study_fields)
+    try:
+        study = resolve_study_details(study, study_fields)
+        temporal_position_identifier, number_of_temporal_positions = validate_temporal_position(
+            temporal_position_identifier, temporal_position_index, number_of_temporal_positions
+        )
+    except ValueError as exc:
+        return {'error': str(exc)}
     pydicom = shared_constants.pydicom
     generate_uid = shared_constants.generate_uid
 
@@ -222,6 +233,8 @@ def export_voxel_grid_to_dicom_iter(
     try:
         source_grid = validate_numeric_array(voxel_grid, name="voxel_grid", ndim=3)
         validate_dicom_pixel_size(*source_grid.shape[:2], bytes_per_pixel=2)
+        if modality == "PT" and source_grid.shape[2] > 65535:
+            raise ValueError("PET NumberOfSlices and ImageIndex cannot exceed 65535")
         vx_m, vy_m, vz_m = resolve_positive_voxel_size(voxel_size)
         bbox_components = [float(bbox_min.x), float(bbox_min.y), float(bbox_min.z)]
         if not all(np.isfinite(component) for component in bbox_components):
@@ -397,7 +410,13 @@ def export_projection_to_dicom(
     if not shared_constants.ensure_pydicom_available():
         return {'error': 'pydicom not available'}
 
-    study = resolve_study_details(study, study_fields)
+    try:
+        study = resolve_study_details(study, study_fields)
+        temporal_position_identifier, number_of_temporal_positions = validate_temporal_position(
+            temporal_position_identifier, temporal_position_index, number_of_temporal_positions
+        )
+    except ValueError as exc:
+        return {'error': str(exc)}
     pydicom = shared_constants.pydicom
     generate_uid = shared_constants.generate_uid
 
@@ -430,14 +449,20 @@ def export_projection_to_dicom(
             orientation = [float(value) for value in image_orientation_patient]
             if not all(np.isfinite(value) for value in orientation):
                 raise ValueError("image_orientation_patient values must be finite")
+            cosine = np.array(orientation).reshape(2, 3)
+            if not np.allclose(cosine @ cosine.T, np.eye(2), rtol=0, atol=1e-5):
+                raise ValueError("image_orientation_patient must contain orthonormal directions")
         else:
             orientation = None
         os.makedirs(output_dir, exist_ok=True)
     except (TypeError, ValueError, OSError) as exc:
         return {'error': str(exc)}
 
-    if image_2d.dtype != np.uint16:
-        image_2d = np.clip(image_2d, 0, 65535).astype(np.uint16, copy=False)
+    if image_2d.dtype.kind in "iu":
+        upper = min(65535, np.iinfo(image_2d.dtype).max)
+        image_2d = np.clip(image_2d, 0, upper).astype("<u2", copy=False)
+    else:
+        image_2d = np.rint(np.clip(image_2d, 0, 65535)).astype("<u2", copy=False)
 
     series_instance_uid = series_instance_uid or generate_uid()
 

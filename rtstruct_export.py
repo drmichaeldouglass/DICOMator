@@ -47,6 +47,7 @@ from .constants import (
     resolve_positive_voxel_size,
     truncate_dicom_text,
     truncate_lo,
+    format_ds,
     truncate_sh,
 )
 from .dicom_common import (
@@ -127,8 +128,8 @@ def _walk_loops(cut_edges: list) -> tuple[list[list[tuple[float, float, float]]]
     vertices), so branch points such as a loop with a stray edge attached do
     not derail the loop walk. At crossings where multiple continuations
     remain (e.g. a figure-eight cross-section), the walk closes a loop back
-    onto its own path when possible and otherwise picks the most collinear
-    unused edge, keeping each lobe's edges together. Loops joined by a
+    onto its own path when possible. At a planar pinch it follows the next
+    edge in angular order rather than crossing to the opposite edge. Loops joined by a
     bridging edge are each recovered; only the bridge is dropped.
 
     The walk uses vertex/edge object-identity comparisons, which are valid
@@ -215,9 +216,16 @@ def _walk_loops(cut_edges: list) -> tuple[list[list[tuple[float, float, float]]]
                     + prev_dir[1] * direction[1]
                     + prev_dir[2] * direction[2]
                 )
-                # Prefer an edge that closes a loop of three or more vertices,
-                # then the most collinear continuation.
-                key = (path_indices.get(nxt, len(path)) < len(path) - 2, dot)
+                if len(incident[current]) >= 4:
+                    # At a degree-4 (or higher) pinch, take the next unused
+                    # edge clockwise from the reverse incoming direction.
+                    # Straight-through pairing can cross the other contour.
+                    cross = prev_dir[0] * direction[1] - prev_dir[1] * direction[0]
+                    turn = math.atan2(cross, -dot) % (2 * math.pi)
+                    key = (False, -turn)
+                else:
+                    # Preserve bridge and simple closed-loop recovery.
+                    key = (path_indices.get(nxt, len(path)) < len(path) - 2, dot)
                 if best_edge is None or key > best_key:
                     best_edge, best_key = edge, key
 
@@ -259,6 +267,8 @@ def _world_bmesh(
 
     bm = bmesh.new()
     try:
+        if mesh_data is None:
+            return bm
         bm.from_mesh(mesh_data)
         # Imported flat-shaded faces can have separate vertices at the exact
         # same position. Join their open seams on the temporary mesh before
@@ -455,8 +465,30 @@ def _lies_inside(inner_xy: np.ndarray, outer_xy: np.ndarray) -> bool:
     Evenly spaced vertices of the inner loop are tested; loops that cross
     have some vertices inside and some outside, so they are not "inside".
     """
+    # A tangent vertex is on the boundary, not outside. Require a strict
+    # interior sample as well so coincident loops cannot be mistaken for holes.
+    tolerance = 1e-8  # metres, consistent with the planar triangulation
+    if (np.any(inner_xy.min(axis=0) < outer_xy.min(axis=0) - tolerance)
+            or np.any(inner_xy.max(axis=0) > outer_xy.max(axis=0) + tolerance)):
+        return False
+    segment = np.roll(outer_xy, -1, axis=0) - outer_xy
+    squared = np.sum(segment * segment, axis=1)
     step = max(1, len(inner_xy) // _NESTING_SAMPLE_POINTS)
-    return all(_point_in_loop(float(x), float(y), outer_xy) for x, y in inner_xy[::step])
+    sample = inner_xy[::step]
+    # Midpoints also cover a cavity whose vertices all happen to touch.
+    midpoints = (inner_xy + np.roll(inner_xy, -1, axis=0)) * 0.5
+    strictly_inside = False
+    for point in np.concatenate((sample, midpoints[::step])):
+        offset = point - outer_xy
+        projection = np.divide(np.sum(offset * segment, axis=1), squared,
+                               out=np.zeros_like(squared), where=squared > 0)
+        closest = offset - np.clip(projection, 0, 1)[:, None] * segment
+        if np.any(np.sum(closest * closest, axis=1) <= tolerance ** 2):
+            continue
+        if not _point_in_loop(float(point[0]), float(point[1]), outer_xy):
+            return False
+        strictly_inside = True
+    return strictly_inside
 
 
 def _has_nested_loops(loops: Sequence[Sequence[Sequence[float]]]) -> bool:
@@ -784,7 +816,9 @@ def build_rtstruct_dataset(
             return None
         idx = int(round((float(z_m) - bbox_min_z_m) / vz_m - 0.5))
         if 0 <= idx < len(ct_uids_by_slice):
-            return ct_uids_by_slice[idx]
+            centre = bbox_min_z_m + (idx + 0.5) * vz_m
+            if abs(float(z_m) - centre) <= min(1e-6, vz_m * 0.01):
+                return ct_uids_by_slice[idx]
         return None
 
     # --- ROI Contour Sequence ---
@@ -814,11 +848,10 @@ def build_rtstruct_dataset(
                 if len(loop) < 3:
                     continue
                 # Flatten to [x1_mm, y1_mm, z1_mm, x2_mm, ...] in mm.
-                contour_data: list[float] = []
+                contour_data: list[str] = []
                 for (x_m, y_m, _z) in loop:
-                    contour_data.append(round(x_m * 1000.0, 4))
-                    contour_data.append(round(y_m * 1000.0, 4))
-                    contour_data.append(round(z_m * 1000.0, 4))
+                    contour_data.extend(format_ds(round(value * 1000.0, 4))
+                                        for value in (x_m, y_m, z_m))
 
                 contour_item = Dataset()
                 contour_item.ContourGeometricType = geometric_type
@@ -953,7 +986,10 @@ def export_rtstruct_to_dicom_iter(
     if not shared_constants.ensure_pydicom_available():
         return {"error": "pydicom not available"}
 
-    study = resolve_study_details(study, study_fields)
+    try:
+        study = resolve_study_details(study, study_fields)
+    except ValueError as exc:
+        return {"error": str(exc)}
     generate_uid = shared_constants.generate_uid
 
     try:

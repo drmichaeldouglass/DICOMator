@@ -290,7 +290,7 @@ def test_bounds_without_modifiers_come_from_the_base_mesh():
     class _NoBoundBox:
         name = "Masked"
         data = SimpleNamespace(
-            vertices=_RecordingVertices([-0.1, -0.2, -0.3, 0.1, 0.2, 0.3])
+            vertices=_RecordingVertices([-0.1, -0.2, -0.3, 0.1, 0.2, 0.3]), polygons=[object()]
         )
         matrix_world = _IdentityMatrix()
 

@@ -223,7 +223,7 @@ def test_gradient_only_distortion_matches_per_slice_remap():
     rel1 = o1 - c1
     r_max_sq = (c0 * c0 + c1 * c1) + 1e-3
     rho_sq = (rel0 * rel0 + rel1 * rel1) / r_max_sq
-    grad_factor = (1.0 - 0.08 * rho_sq).astype(np.float32)
+    grad_factor = (1.0 / np.sqrt(1.0 + ((1.0 - 0.08) ** -2 - 1.0) * rho_sq)).astype(np.float32)
     base0 = c0 + grad_factor * rel0
     base1 = c1 + grad_factor * rel1
     jacobian = artifacts._inverse_map_jacobian(base0, base1)

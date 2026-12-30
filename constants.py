@@ -626,7 +626,7 @@ def estimate_peak_memory_bytes(
     if export_image_series or export_drr:
         # The int16 HU grid itself.
         image_bytes = 2
-        if artifacts_enabled:
+        if artifacts_enabled or gibbs_enabled:
             # Stages run one at a time, but while one runs the chain still
             # holds the voxelized grid (above) and the previous stage's int16
             # output (2 B). The worst non-Gibbs stage, quantum (Poisson)
@@ -654,6 +654,8 @@ def estimate_peak_memory_bytes(
     image_peak = total * image_bytes
     if export_drr and detector_size is not None:
         width, height = detector_size
+        if width <= 0 or height <= 0:
+            raise ValueError("Detector dimensions must be positive")
         rows = max(1, min(height, DRR_RAYS_PER_CHUNK // width))
         # tracemalloc: 51.6 MB for a 1920x1080 detector on 32^3, i.e. about
         # 420 B per ray in the chunk being traced, on top of the full-detector

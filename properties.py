@@ -133,8 +133,8 @@ class DICOMATOR_PG_properties(bpy.types.PropertyGroup):
     saved_configs: bpy.props.StringProperty(options={"HIDDEN"})
     case_status: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     comparison: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
-    report_a: bpy.props.StringProperty(name="Plan A", subtype="FILE_PATH")
-    report_b: bpy.props.StringProperty(name="Plan B", subtype="FILE_PATH")
+    report_a: bpy.props.StringProperty(name="Plan A", subtype="FILE_PATH", options={"PATH_SUPPORTS_BLEND_RELATIVE"})
+    report_b: bpy.props.StringProperty(name="Plan B", subtype="FILE_PATH", options={"PATH_SUPPORTS_BLEND_RELATIVE"})
     acquire_ct: bpy.props.BoolProperty(name="CT", default=True)
     acquire_mr: bpy.props.BoolProperty(name="MR", default=True)
     acquire_pt: bpy.props.BoolProperty(name="PET", default=True)
@@ -177,7 +177,8 @@ class DICOMATOR_PG_properties(bpy.types.PropertyGroup):
     view_width: bpy.props.FloatProperty(name="Window", default=400, min=0.01, max=100000)
     view_level: bpy.props.FloatProperty(name="Level", default=40, min=-2000, max=100000)
     view_opacity: bpy.props.FloatProperty(name="Opacity", default=0.65, min=0, max=1, subtype="FACTOR")
-    view_max: bpy.props.FloatProperty(name="Overlay max (0 auto)", default=0, min=0)
+    view_max: bpy.props.FloatProperty(name="Overlay max (0 auto)", default=0, min=0,
+        description="Upper display value; CT starts at -1000 HU and defaults to +1000 HU")
     view_iso: bpy.props.FloatProperty(
         name="Isodose reference (Gy)", default=0, min=0, description="0 uses peak dose. Draw 50%, 80%, 95% and 100%"
     )
@@ -512,8 +513,8 @@ class DICOMATOR_PG_properties(bpy.types.PropertyGroup):
         ],
     )
     bio_slice: bpy.props.FloatProperty(name="Axial position (%)", min=0, max=100, default=50)
-    bio_dose: bpy.props.StringProperty(name="PLAN RTDOSE", subtype="FILE_PATH", update=reset_fraction_count)
-    bio_truth: bpy.props.StringProperty(name="Truth NPZ", subtype="FILE_PATH", update=reset_treatment)
+    bio_dose: bpy.props.StringProperty(name="PLAN RTDOSE", subtype="FILE_PATH", options={"PATH_SUPPORTS_BLEND_RELATIVE"}, update=reset_fraction_count)
+    bio_truth: bpy.props.StringProperty(name="Truth NPZ", subtype="FILE_PATH", options={"PATH_SUPPORTS_BLEND_RELATIVE"}, update=reset_treatment)
 
     ui_mode: bpy.props.EnumProperty(
         name="Mode",

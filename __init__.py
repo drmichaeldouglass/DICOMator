@@ -15,6 +15,7 @@ for _module_name in (
     "constants",
     "utils",
     "artifacts",
+    "dicom_common",
     "dicom_export",
     "drr",
     # Before the exporters and operators that import from it, so a reload
@@ -55,7 +56,7 @@ from .dicom_common import StudyDetails
 from .dicom_export import export_projection_to_dicom, export_voxel_grid_to_dicom
 from .drr import generate_drr_from_hu_volume, resolve_drr_detector_size
 from .studio import DICOMATOR_OT_studio
-from .viewer import DICOMATOR_OT_viewer, close_view
+from .viewer import DICOMATOR_OT_viewer, register_view_handlers, unregister_view_handlers
 from .tumour_tools import DICOMATOR_OT_stage, DICOMATOR_OT_tumour_study, DICOMATOR_OT_score_tumour, DICOMATOR_OT_review_tumour
 from .operators import DICOMATOR_OT_export_dicom
 from .rtdose_export import export_rtdose_to_dicom
@@ -154,6 +155,7 @@ def register() -> None:  # pragma: no cover - Blender registration
             items=ROI_TYPE_ITEMS,
             default="OAR",
         )
+        register_view_handlers()
     except Exception:
         # Blender does not roll back a partially failed add-on registration.
         # Remove every property that may have been installed and only the
@@ -180,7 +182,7 @@ def register() -> None:  # pragma: no cover - Blender registration
 
 
 def unregister() -> None:  # pragma: no cover - Blender registration
-    close_view()
+    unregister_view_handlers()
     if hasattr(bpy.types.Scene, "dicomator_props"):
         del bpy.types.Scene.dicomator_props
 

@@ -31,6 +31,8 @@ spatial attributes (``ImagePositionPatient``, ``PixelSpacing``,
 from __future__ import annotations
 
 import os
+from tempfile import TemporaryDirectory, mkdtemp
+import shutil
 from typing import Optional, Sequence
 
 import numpy as np
@@ -165,9 +167,57 @@ def _encode_dose_grid(source_grid: np.ndarray) -> tuple[np.ndarray, str]:
         scaled = dose_f32 / np.float32(dose_grid_scaling)
     np.clip(scaled, np.float32(0.0), safe_max_pixel, out=scaled)
     pixel_frames = np.ascontiguousarray(
-        scaled.astype(np.uint32).transpose(2, 1, 0)
+        scaled.astype("<u4").transpose(2, 1, 0)
     )
     return pixel_frames, dose_grid_scaling_text
+
+
+def _publish_dose_pair(staged_files, output_dir):
+    """Publish both saved objects, retaining backups if rollback itself fails."""
+    destinations = [(source, os.path.join(output_dir, os.path.basename(source))) for source in staged_files]
+    for _, final in destinations:
+        if os.path.lexists(final) and (not os.path.isfile(final) or os.path.islink(final)):
+            raise ValueError(f"RT output is not a regular file: {final}")
+    backup_dir = None
+    backups = []
+    published = []
+    try:
+        for _, final in destinations:
+            if os.path.lexists(final):
+                if backup_dir is None:
+                    backup_dir = mkdtemp(prefix=".dicomator-previous-dose-", dir=output_dir)
+                backup = os.path.join(backup_dir, os.path.basename(final))
+                os.replace(final, backup)
+                backups.append((backup, final))
+        for source, final in destinations:
+            os.replace(source, final)
+            published.append(final)
+    except Exception as exc:
+        errors = []
+        backed_up = {final for _, final in backups}
+        for final in published:
+            if final not in backed_up:
+                try:
+                    os.unlink(final)
+                except OSError as cleanup_exc:
+                    errors.append(str(cleanup_exc))
+        for backup, final in backups:
+            try:
+                os.replace(backup, final)
+            except OSError as cleanup_exc:
+                errors.append(str(cleanup_exc))
+        if errors:
+            # This backup is deliberately outside the staging directory, so
+            # TemporaryDirectory cleanup cannot remove the prior dataset.
+            raise RuntimeError(
+                f"{exc}; rollback incomplete: {'; '.join(errors)}. "
+                f"Prior files retained at {backup_dir or output_dir}"
+            ) from exc
+        if backup_dir is not None:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        raise
+    if backup_dir is not None:
+        shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def export_rtdose_to_dicom(
@@ -236,7 +286,10 @@ def export_rtdose_to_dicom(
     if not shared_constants.ensure_pydicom_available():
         return {"error": "pydicom not available"}
 
-    study = resolve_study_details(study, study_fields)
+    try:
+        study = resolve_study_details(study, study_fields)
+    except ValueError as exc:
+        return {"error": str(exc)}
     pydicom = shared_constants.pydicom
     generate_uid = shared_constants.generate_uid
 
@@ -286,95 +339,102 @@ def export_rtdose_to_dicom(
     series_instance_uid = series_instance_uid or generate_uid()
     sop_instance_uid = generate_uid()
 
-    plan_sop_instance_uid: Optional[str] = None
-    if write_rtplan:
-        try:
-            plan_sop_instance_uid, _plan_filename = _export_minimal_rtplan(
-                output_dir,
-                study=study,
-                series_description=series_description,
-                series_number=series_number,
-                phase_index=phase_index,
-                derivation_description=derivation_description,
-            )
-        except Exception as exc:
-            return {"error": f"Error saving companion RT Plan DICOM file: {exc}"}
-
     try:
-        ds = new_dicom_dataset(
-            RTDOSE_SOP_CLASS,
-            sop_instance_uid,
-            derivation_description or "Synthetic RT Dose voxelized from Blender geometry",
-        )
-        write_patient_and_study(ds, study)
-        write_series(
-            ds,
-            study,
-            modality="RTDOSE",
-            series_instance_uid=series_instance_uid,
-            series_number=series_number,
-            description=truncate_lo(series_description, "RT Dose from DICOMator"),
-        )
-        write_virtual_equipment(ds)
-        ds.OperatorsName = ""
-        write_frame_of_reference(ds, study)
+        staging = TemporaryDirectory(prefix=".dicomator-dose-", dir=output_dir)
+    except OSError as exc:
+        return {"error": f"Cannot stage RT Dose output: {exc}"}
+    with staging as staged_dir:
+        plan_sop_instance_uid: Optional[str] = None
+        if write_rtplan:
+            try:
+                plan_sop_instance_uid, _plan_filename = _export_minimal_rtplan(
+                    staged_dir,
+                    study=study,
+                    series_description=series_description,
+                    series_number=series_number,
+                    phase_index=phase_index,
+                    derivation_description=derivation_description,
+                )
+            except Exception as exc:
+                return {"error": f"Error saving companion RT Plan DICOM file: {exc}"}
 
-        # --- General image / multi-frame ---
-        ds.InstanceNumber = "1"
-        ds.ContentDate = study.date_str
-        ds.ContentTime = study.time_str
-        ds.ImageType = ["DERIVED", "PRIMARY", "DOSE"]
-        if depth > 1:
-            ds.NumberOfFrames = int(depth)
-            ds.FrameIncrementPointer = pydicom.tag.Tag(0x3004, 0x000C)
-            ds.GridFrameOffsetVector = format_ds_sequence(iz * vz_mm for iz in range(depth))
+        try:
+            ds = new_dicom_dataset(
+                RTDOSE_SOP_CLASS,
+                sop_instance_uid,
+                derivation_description or "Synthetic RT Dose voxelized from Blender geometry",
+            )
+            write_patient_and_study(ds, study)
+            write_series(
+                ds,
+                study,
+                modality="RTDOSE",
+                series_instance_uid=series_instance_uid,
+                series_number=series_number,
+                description=truncate_lo(series_description, "RT Dose from DICOMator"),
+            )
+            write_virtual_equipment(ds)
+            ds.OperatorsName = ""
+            write_frame_of_reference(ds, study)
 
-        # --- Image plane ---
-        # ImagePositionPatient is the center of the first voxel (PS3.3
-        # C.7.6.2.1.1), not the grid corner.  Offset by half a voxel so the
-        # dose grid aligns with the co-exported CT/RT Structure Set.
-        ds.ImagePositionPatient = format_ds_sequence((
-            min_x_mm + 0.5 * vx_mm,
-            min_y_mm + 0.5 * vy_mm,
-            min_z_mm + 0.5 * vz_mm,
-        ))
-        ds.ImageOrientationPatient = format_ds_sequence((1.0, 0.0, 0.0, 0.0, 1.0, 0.0))
-        ds.PixelSpacing = format_ds_sequence((vy_mm, vx_mm))
-        ds.SliceThickness = format_ds(vz_mm)
+            # --- General image / multi-frame ---
+            ds.InstanceNumber = "1"
+            ds.ContentDate = study.date_str
+            ds.ContentTime = study.time_str
+            ds.ImageType = ["DERIVED", "PRIMARY", "DOSE"]
+            if depth > 1:
+                ds.NumberOfFrames = int(depth)
+                ds.FrameIncrementPointer = pydicom.tag.Tag(0x3004, 0x000C)
+                ds.GridFrameOffsetVector = format_ds_sequence(iz * vz_mm for iz in range(depth))
 
-        # --- Pixel dimensions ---
-        ds.Rows = int(height)
-        ds.Columns = int(width)
-        ds.SamplesPerPixel = 1
-        ds.PhotometricInterpretation = "MONOCHROME2"
-        ds.BitsAllocated = 32
-        ds.BitsStored = 32
-        ds.HighBit = 31
-        ds.PixelRepresentation = 0  # unsigned
+            # --- Image plane ---
+            # ImagePositionPatient is the center of the first voxel (PS3.3
+            # C.7.6.2.1.1), not the grid corner.  Offset by half a voxel so the
+            # dose grid aligns with the co-exported CT/RT Structure Set.
+            ds.ImagePositionPatient = format_ds_sequence((
+                min_x_mm + 0.5 * vx_mm,
+                min_y_mm + 0.5 * vy_mm,
+                min_z_mm + 0.5 * vz_mm,
+            ))
+            ds.ImageOrientationPatient = format_ds_sequence((1.0, 0.0, 0.0, 0.0, 1.0, 0.0))
+            ds.PixelSpacing = format_ds_sequence((vy_mm, vx_mm))
+            ds.SliceThickness = format_ds(vz_mm)
 
-        # --- RT Dose specific ---
-        ds.DoseUnits = "GY"
-        ds.DoseType = resolved_dose_type
-        ds.DoseSummationType = summation_type
-        ds.DoseGridScaling = dose_grid_scaling_text
-        if plan_sop_instance_uid is not None:
-            ref_plan = shared_constants.Dataset()
-            ref_plan.ReferencedSOPClassUID = RTPLAN_SOP_CLASS
-            ref_plan.ReferencedSOPInstanceUID = plan_sop_instance_uid
-            ds.ReferencedRTPlanSequence = [ref_plan]
+            # --- Pixel dimensions ---
+            ds.Rows = int(height)
+            ds.Columns = int(width)
+            ds.SamplesPerPixel = 1
+            ds.PhotometricInterpretation = "MONOCHROME2"
+            ds.BitsAllocated = 32
+            ds.BitsStored = 32
+            ds.HighBit = 31
+            ds.PixelRepresentation = 0  # unsigned
 
-        # Pixel data: all frames concatenated in slice order (C-contiguous).
-        ds.PixelData = pixel_frames.tobytes()
+            # --- RT Dose specific ---
+            ds.DoseUnits = "GY"
+            ds.DoseType = resolved_dose_type
+            ds.DoseSummationType = summation_type
+            ds.DoseGridScaling = dose_grid_scaling_text
+            if plan_sop_instance_uid is not None:
+                ref_plan = shared_constants.Dataset()
+                ref_plan.ReferencedSOPClassUID = RTPLAN_SOP_CLASS
+                ref_plan.ReferencedSOPInstanceUID = plan_sop_instance_uid
+                ds.ReferencedRTPlanSequence = [ref_plan]
 
-        if phase_index is not None:
-            filename = os.path.join(output_dir, f"Phase_{int(phase_index):03d}_RTDose.dcm")
-        else:
-            filename = os.path.join(output_dir, "RTDose.dcm")
+            # Pixel data: all frames concatenated in slice order (C-contiguous).
+            ds.PixelData = pixel_frames.tobytes()
 
-        ds.save_as(filename, enforce_file_format=True)
+            if phase_index is not None:
+                filename = os.path.join(staged_dir, f"Phase_{int(phase_index):03d}_RTDose.dcm")
+            else:
+                filename = os.path.join(staged_dir, "RTDose.dcm")
 
-    except Exception as exc:
-        return {"error": f"Error saving RT Dose DICOM file: {exc}"}
+            ds.save_as(filename, enforce_file_format=True)
+            _publish_dose_pair((_plan_filename, filename), output_dir)
+            filename = os.path.join(output_dir, os.path.basename(filename))
+
+        except Exception as exc:
+            return {"error": f"Error saving RT Dose DICOM file: {exc}"}
 
     return {"success": f"Successfully exported RT Dose to {filename}"}
 

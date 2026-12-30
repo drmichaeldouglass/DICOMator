@@ -231,31 +231,34 @@ def _assert_face_on_slice_plane_fills_the_slice() -> None:
 
 
 def _run_operator(scene, meshes, report=lambda *args: None):
-    """Drive the real export job while standing in for Blender's UI event loop."""
+    """Run the real export operator synchronously in background Blender."""
+    def no_modal(*args, **kwargs):
+        raise AssertionError("Background export must not install a modal handler")
+
     context = SimpleNamespace(
         scene=scene, selected_objects=meshes, active_object=meshes[0], window=None,
         evaluated_depsgraph_get=bpy.context.evaluated_depsgraph_get,
-        workspace=SimpleNamespace(status_text_set=lambda value: None),
-        window_manager=SimpleNamespace(
-            progress_begin=lambda *args: None, progress_end=lambda: None,
-            event_timer_add=lambda *args, **kwargs: object(),
-            event_timer_remove=lambda timer: None, modal_handler_add=lambda operator: None,
-        ),
+        window_manager=SimpleNamespace(event_timer_add=no_modal, modal_handler_add=no_modal),
     )
-    operator = SimpleNamespace(report=report, _timer=None)
-    operator._export_job = lambda ctx, config: DICOMATOR_OT_export_dicom._export_job(
-        operator, ctx, config
-    )
-    assert DICOMATOR_OT_export_dicom.execute(operator, context) == {'RUNNING_MODAL'}
     outcome = {}
-    try:
-        while True:
-            next(operator._job)
-    except StopIteration as stop:
-        outcome = stop.value
-    finally:
-        error = DICOMATOR_OT_export_dicom._finish(operator, context, commit="success" in outcome)
-    assert error is None, error
+
+    def record(level, message):
+        report(level, message)
+        if "INFO" in level:
+            outcome["success"] = message
+        if "ERROR" in level:
+            outcome["error"] = message
+
+    operator = SimpleNamespace(report=record, _timer=None, _job=None)
+    operator._export_job = lambda ctx, config: DICOMATOR_OT_export_dicom._export_job(operator, ctx, config)
+    operator._drain = lambda ctx, deadline: DICOMATOR_OT_export_dicom._drain(operator, ctx, deadline)
+    operator._finish = lambda ctx, **kwargs: DICOMATOR_OT_export_dicom._finish(operator, ctx, **kwargs)
+    result = DICOMATOR_OT_export_dicom.execute(operator, context)
+    assert result in ({"FINISHED"}, {"CANCELLED"}), result
+    if result == {"CANCELLED"}:
+        outcome.pop("success", None)
+    assert not DICOMATOR_OT_export_dicom._running
+    assert operator._job is None and operator._timer is None
     return outcome
 
 

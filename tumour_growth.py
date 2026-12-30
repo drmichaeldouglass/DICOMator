@@ -76,8 +76,8 @@ def simulate_iter(
     necrotic = np.zeros_like(mask)
     if state is not None:
         vascular = state["vascular"].astype(float, copy=True)
-        hypoxic_days = state["hypoxic_days"].copy()
-        necrotic = state["necrotic"].copy()
+        hypoxic_days = np.asarray(state["hypoxic_days"], dtype=np.float64).copy()
+        necrotic = np.asarray(state["necrotic"], dtype=bool).copy()
         if any(a.shape != cells.shape for a in (vascular, hypoxic_days, necrotic)):
             raise ValueError("Invalid continuation state")
         mask = mask & ~necrotic
@@ -134,7 +134,9 @@ def simulate_iter(
         _, available = oxygen()
         # Local and neighbouring vessels seed recruitment. An isolated avascular
         # component cannot grow vessels spontaneously.
-        support = np.clip(vascular + _flux(vascular, edges) / 6, 0, 1)
+        # Seven-point stencil: centre plus six neighbours, with no-flux
+        # faces retaining their weight at tissue boundaries.
+        support = np.clip(vascular + _flux(vascular, edges) / 7, 0, 1)
         signal = cells * (1 - available) * support
         vascular += (1 - vascular) * (-np.expm1(-s.angiogenesis * dt * signal))
         vascular *= np.exp(-s.regression * dt * (1 - cells))
@@ -147,7 +149,13 @@ def simulate_iter(
             hypoxic = (cells > 0) & (s.supply_mmhg * available < s.necrosis_mmhg)
             hypoxic_days[~hypoxic] = 0
             hypoxic_days[hypoxic] += dt
-            dead = hypoxic_days >= s.necrosis_days
+            # Accumulated floating point steps may round just below the
+            # threshold. Bound the time tolerance to roundoff, not a full step.
+            tolerance = min(
+                dt * 1e-6,
+                8 * np.finfo(np.float64).eps * max(1, s.necrosis_days * per_day) * s.necrosis_days,
+            )
+            dead = hypoxic & (hypoxic_days >= s.necrosis_days - tolerance)
             if dead.any():
                 necrotic |= dead
                 mask = mask & ~dead

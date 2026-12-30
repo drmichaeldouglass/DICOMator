@@ -318,6 +318,8 @@ def _object_geometry(
         obj_eval = obj.evaluated_get(depsgraph)
         mesh = obj_eval.to_mesh(preserve_all_data_layers=False, depsgraph=depsgraph)
         try:
+            if mesh is None:
+                return None
             verts_world = _world_vertex_array(mesh, obj_eval.matrix_world)
             polygons = _mesh_polygon_indices(mesh)
         finally:
@@ -471,9 +473,13 @@ def _object_world_vertices(
         obj_eval = obj.evaluated_get(depsgraph)
         mesh = obj_eval.to_mesh(preserve_all_data_layers=False, depsgraph=depsgraph)
         try:
+            if mesh is None or not len(mesh.polygons):
+                return np.empty((0, 3), dtype=np.float64)
             return _world_vertex_array(mesh, obj_eval.matrix_world)
         finally:
             obj_eval.to_mesh_clear()
+    if not len(obj.data.polygons):
+        return np.empty((0, 3), dtype=np.float64)
     return _world_vertex_array(obj.data, obj.matrix_world)
 
 
@@ -664,36 +670,44 @@ def _voxelize_objects_iter(
         recovered_columns = 0
         stalled_rays = 0
 
-        def _merged_hits(ray_cast, x_world: float, y_world: float) -> list[float]:
+        def _merged_hits(ray_cast, x_world: float, y_world: float) -> tuple[list[float], bool]:
             nonlocal stalled_rays
             merged, stalled = _column_hits(ray_cast, x_world, y_world, ray_start_z, ray_end_z)
             stalled_rays += int(stalled)
-            return merged
+            return merged, stalled
 
         def _shell_intervals(ray_cast, x_world: float, y_world: float) -> list[tuple[int, int]]:
             """Grid index ranges inside one shell along a column (even/odd)."""
             nonlocal odd_columns, recovered_columns
-            merged = _merged_hits(ray_cast, x_world, y_world)
-            if len(merged) % 2:
+            merged, stalled = _merged_hits(ray_cast, x_world, y_world)
+            if len(merged) % 2 or stalled:
                 odd_columns += 1
+                empty_recovery = 0
                 # Retry edge/vertex-grazing rays with a small deterministic
-                # sub-voxel offset. The first even result preserves stable
-                # output while avoiding arbitrary unpaired surface loss.
+                # sub-voxel offset. Prefer a nonempty even result; four clean
+                # misses also resolve a grazing column to background.
                 for x_fraction, y_fraction in (
                     (0.173, 0.271),
                     (-0.173, 0.271),
                     (0.173, -0.271),
                     (-0.173, -0.271),
                 ):
-                    candidate = _merged_hits(
+                    candidate, retry_stalled = _merged_hits(
                         ray_cast,
                         x_world + x_fraction * vx,
                         y_world + y_fraction * vy,
                     )
-                    if candidate and len(candidate) % 2 == 0:
+                    if retry_stalled or len(candidate) % 2:
+                        continue
+                    if candidate:
                         merged = candidate
                         recovered_columns += 1
                         break
+                    empty_recovery += 1
+                else:
+                    if empty_recovery == 4:
+                        merged = []
+                        recovered_columns += 1
             intervals: list[tuple[int, int]] = []
             for start in range(0, len(merged) - 1, 2):
                 # A voxel is filled when its centre lies between the entry and
@@ -705,7 +719,12 @@ def _voxelize_objects_iter(
                 s_idx = max(0, start_idx)
                 e_idx = min(depth - 1, end_idx)
                 if e_idx >= s_idx:
-                    intervals.append((s_idx, e_idx))
+                    # Surface tolerances can make consecutive ranges overlap.
+                    # A shell contributes at most once to any voxel (dose or winding).
+                    if intervals and s_idx <= intervals[-1][1] + 1:
+                        intervals[-1] = (intervals[-1][0], max(intervals[-1][1], e_idx))
+                    else:
+                        intervals.append((s_idx, e_idx))
             return intervals
 
         single_shell = len(shells) == 1

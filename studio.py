@@ -7,7 +7,7 @@ import bpy
 import numpy as np
 
 from .constants import ARTIFACT_FLAGS, MRI_MODALITIES
-from .tumour_tools import study_path, activate
+from .tumour_tools import study_path, activate, selected_file
 
 # Synthetic demonstration scenarios. These values were chosen to exercise
 # contrasting software behaviours, not estimated from patients.
@@ -211,8 +211,10 @@ def compare(a, b, frame):
 
 
 def focus_sidebar():
-    window = bpy.context.window
-    if window and window.workspace.name == "DICOMator":
+    manager = bpy.context.window_manager
+    for window in manager.windows if manager else ():
+        if window.workspace.name != "DICOMator":
+            continue
         for area in window.screen.areas:
             if area.type == "VIEW_3D":
                 for region in area.regions:
@@ -284,7 +286,8 @@ class DICOMATOR_OT_studio(bpy.types.Operator):
                 with np.load(study_path(p), allow_pickle=False) as truth:
                     frame = str(truth["frame_uid"])
                 reports = [
-                    json.loads(Path(bpy.path.abspath(x)).read_text(encoding="utf-8")) for x in (p.report_a, p.report_b)
+                    json.loads(selected_file(x, f"Plan {label} report").read_text(encoding="utf-8"))
+                    for label, x in (("A", p.report_a), ("B", p.report_b))
                 ]
                 rows = compare(*reports, frame)
                 p.comparison = json.dumps(

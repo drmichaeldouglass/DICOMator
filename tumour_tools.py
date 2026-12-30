@@ -366,10 +366,17 @@ def activate(props, path):
     props.case_status = json.dumps(summary)
 
 
+def selected_file(value, label):
+    if not value or not str(value).strip():
+        raise ValueError(f"Choose {label} first")
+    path = Path(bpy.path.abspath(value))
+    if not path.is_file():
+        raise ValueError(f"{label} is not a file: {path}")
+    return path
+
+
 def study_path(props):
-    if not props.bio_truth:
-        raise ValueError("Choose or simulate a case first")
-    return Path(bpy.path.abspath(props.bio_truth))
+    return selected_file(props.bio_truth, "a truth NPZ or simulated case")
 
 
 class _ResearchJob:
@@ -378,6 +385,7 @@ class _ResearchJob:
     running = False
     _timer = None
     _job = None
+    _progress_started = False
 
     def execute(self, context):
         if _ResearchJob.running:
@@ -386,12 +394,14 @@ class _ResearchJob:
         _ResearchJob.running = True
         try:
             self._job = self.run(context)
-            if bpy.app.background:
+            if bpy.app.background or getattr(context, "window", None) is None:
                 return self._drain(context, float("inf"))
             wm = context.window_manager
             wm.progress_begin(0, 100)
+            self._progress_started = True
             self._timer = wm.event_timer_add(0.025, window=context.window)
-            wm.modal_handler_add(self)
+            if not wm.modal_handler_add(self):
+                raise RuntimeError("Blender could not register the research job handler")
             return {"RUNNING_MODAL"}
         except Exception as exc:
             self.cancel(context)
@@ -400,13 +410,27 @@ class _ResearchJob:
 
     def cancel(self, context):
         _ResearchJob.running = False
-        if self._timer is not None:
-            context.window_manager.event_timer_remove(self._timer)
-            context.window_manager.progress_end()
-            self._timer = None
-        if self._job is not None:
-            self._job.close()
-            self._job = None
+        timer, self._timer = self._timer, None
+        job, self._job = self._job, None
+        progress_started, self._progress_started = self._progress_started, False
+        errors = []
+        if timer is not None:
+            try:
+                context.window_manager.event_timer_remove(timer)
+            except Exception as exc:
+                errors.append(f"timer cleanup: {exc}")
+        if job is not None:
+            try:
+                job.close()
+            except Exception as exc:
+                errors.append(f"job cleanup: {exc}")
+        if progress_started:
+            try:
+                context.window_manager.progress_end()
+            except Exception as exc:
+                errors.append(f"progress cleanup: {exc}")
+        if errors:
+            self.report({"WARNING"}, "; ".join(errors))
 
     def _drain(self, context, deadline):
         try:
@@ -536,8 +560,8 @@ class DICOMATOR_OT_score_tumour(_ResearchJob, bpy.types.Operator):
             raise ValueError("pydicom unavailable")
         import pydicom
 
-        path = Path(bpy.path.abspath(p.bio_truth))
-        ds = pydicom.dcmread(bpy.path.abspath(p.bio_dose))
+        path = study_path(p)
+        ds = pydicom.dcmread(selected_file(p.bio_dose, "an RT Dose file"))
         with np.load(path, allow_pickle=False) as truth:
             result = score_plan(truth, ds, p.bio_fractions)
             yield 0.1
@@ -609,7 +633,7 @@ class DICOMATOR_OT_review_tumour(bpy.types.Operator):
     def execute(self, context):
         p = context.scene.dicomator_props
         try:
-            with np.load(bpy.path.abspath(p.bio_truth), allow_pickle=False) as truth:
+            with np.load(study_path(p), allow_pickle=False) as truth:
                 field = truth[p.bio_field]
                 if field.ndim != 3 or max(field.shape) > 512:
                     raise ValueError("Expected a study from Tumour Research")

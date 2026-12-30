@@ -8,6 +8,7 @@ frame of reference their coordinates use. Holding those values in one
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import re
 from datetime import datetime
 from typing import Mapping, Optional
 
@@ -56,8 +57,18 @@ def resolve_study_details(study: Optional[StudyDetails], overrides: Mapping[str,
     ``TypeError``. pydicom must be available, since missing UIDs are generated.
     """
     details = replace(study or StudyDetails(), **overrides)
+    sex = str(details.patient_sex or "").strip().upper()
+    if sex not in {"", "M", "F", "O"}:
+        raise ValueError("PatientSex must be M, F, O or empty")
+    position = str(details.patient_position or "").strip().upper()
+    # Patient Position uses defined (extensible) terms. Enforce the CS VR
+    # syntax and VM 1, while allowing additional defined terms.
+    if not re.fullmatch(r"[A-Z0-9_ ]{0,16}", position):
+        raise ValueError("PatientPosition must be a valid DICOM CS value")
     return replace(
         details,
+        patient_sex=sex,
+        patient_position=position,
         study_datetime=details.study_datetime or datetime.now(),
         study_instance_uid=details.study_instance_uid or shared_constants.generate_uid(),
         frame_of_reference_uid=details.frame_of_reference_uid or shared_constants.generate_uid(),
@@ -126,6 +137,30 @@ def write_virtual_equipment(dataset) -> None:
     dataset.StationName = "Blender"
 
 
+def validate_temporal_position(identifier, index, count):
+    # Validate classic single-frame phase attributes before writing any file.
+    def positive(value, name):
+        if value is None:
+            return None
+        try:
+            number = int(value)
+            if number != float(value) or not 1 <= number <= 2**31 - 1:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{name} must be a positive integer") from exc
+        return number
+
+    identifier = positive(identifier, "TemporalPositionIdentifier")
+    index = positive(index, "TemporalPositionIndex")
+    count = positive(count, "NumberOfTemporalPositions")
+    if identifier is not None and index is not None and identifier != index:
+        raise ValueError("Temporal position identifier and index disagree")
+    phase = identifier if identifier is not None else index
+    if phase is not None and count is not None and phase > count:
+        raise ValueError("Temporal position exceeds the number of positions")
+    return phase, count
+
+
 def write_temporal_position(
     dataset,
     *,
@@ -134,12 +169,13 @@ def write_temporal_position(
     count: Optional[int],
 ) -> None:
     """Write the 4D phase attributes that are not ``None``."""
+    phase, count = validate_temporal_position(identifier, index, count)
     if count is not None:
-        dataset.NumberOfTemporalPositions = int(count)
-    if index is not None:
-        dataset.TemporalPositionIndex = int(index)
-    if identifier is not None:
-        dataset.TemporalPositionIdentifier = int(identifier)
+        dataset.NumberOfTemporalPositions = count
+    if phase is not None:
+        # TemporalPositionIndex is an Enhanced Frame Content attribute.
+        # These writers use classic single-frame instances.
+        dataset.TemporalPositionIdentifier = phase
 
 
 __all__ = [
@@ -150,5 +186,6 @@ __all__ = [
     "write_patient_and_study",
     "write_series",
     "write_temporal_position",
+    "validate_temporal_position",
     "write_virtual_equipment",
 ]

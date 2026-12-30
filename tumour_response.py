@@ -151,7 +151,10 @@ def paired_cohort(cases, *, samples=10, seed=42, relative_sd=0.1, followup=0, cl
     """Paired synthetic scenarios with identical parameter draws across plans in each case."""
     if not isinstance(samples, int) or samples < 1 or not 0 <= relative_sd <= 1:
         raise ValueError("Invalid ensemble parameters")
-    rng = np.random.default_rng(seed)
+    root_seed = np.random.SeedSequence(seed)
+    rng = np.random.default_rng(root_seed)
+    # Generate one root of integer entropy, reused for each paired plan.
+    paired_entropy = [int(seed)] if isinstance(seed, (int, np.integer)) else root_seed.generate_state(4).tolist()
     rows = []
     for case_index, (case_id, truth, plans) in enumerate(cases):
         if len(plans) < 2:
@@ -172,7 +175,7 @@ def paired_cohort(cases, *, samples=10, seed=42, relative_sd=0.1, followup=0, cl
                     sensitivity_scale=s,
                     followup=followup,
                     clonogens_mm3=clonogens_mm3,
-                    seed=[seed, case_index, i],
+                    seed=[*paired_entropy, case_index, i],
                 )["followup_burden_ratio"]
                 for i, (g, s) in enumerate(draws)
             ]

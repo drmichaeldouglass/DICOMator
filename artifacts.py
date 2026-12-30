@@ -485,9 +485,10 @@ def add_metal_artifacts(
     scale = 1.0
     if max(width, height) > work_cap:
         scale = work_cap / float(max(width, height))
-    w0 = max(8, int(round(width * scale)))
-    h0 = max(8, int(round(height * scale)))
-    path_scale = float(width) / float(w0)
+    w0 = max(1, int(round(width * scale)))
+    h0 = max(1, int(round(height * scale)))
+    # Use the common scale, not an axis-specific rounded extent.
+    path_scale = 1.0 / scale
     angles = np.linspace(0.0, math.pi, num_views, endpoint=False)
     g0, g1 = np.indices((w0, h0), dtype=np.float32)
     half_diag = 0.5 * float(math.hypot(w0, h0)) + 1e-3
@@ -518,7 +519,7 @@ def add_metal_artifacts(
     global_peak = 0.0
     for iz in range(depth):
         source_slice = hu_array[:, :, iz].astype(np.float32, copy=False)
-        source_mask = source_slice >= density_threshold
+        source_mask = source_slice > density_threshold
         if not np.any(source_mask):
             continue
 
@@ -644,7 +645,7 @@ def add_ring_artifacts(
     """
 
     # Validate user-provided ring parameters.
-    if thickness <= 0.0:
+    if not np.isfinite(thickness) or thickness <= 0.0:
         raise ValueError("thickness must be a positive number")
     if ring_radius is not None and not (0.0 <= ring_radius <= 1.0):
         raise ValueError("ring_radius must be between 0.0 and 1.0 (relative radius) or None")
@@ -833,6 +834,8 @@ def add_poisson_noise(hu_array: np.ndarray, scale: float = 150.0, rng: Generator
         Volume with Poisson-distributed fluctuations as ``int16``.
     """
 
+    if not np.isfinite(scale):
+        raise ValueError("scale must be finite")
     if scale <= 0.0:
         return hu_array.astype(np.int16, copy=False)
 
@@ -1069,6 +1072,8 @@ def add_mri_geometric_distortion(
         Geometrically distorted volume, preserving the input dtype.
     """
 
+    if not np.isfinite(gradient_strength) or not -0.5 <= gradient_strength <= 0.5:
+        raise ValueError("gradient_strength must be finite and between -0.5 and 0.5")
     if intensity_array.ndim != 3:
         return intensity_array
     if abs(gradient_strength) <= 0.0 and b0_strength <= 0.0:
@@ -1088,10 +1093,17 @@ def add_mri_geometric_distortion(
     r_max_sq = (c0 * c0 + c1 * c1) + 1e-3
     rho_sq = (rel0 * rel0 + rel1 * rel1) / r_max_sq
 
-    # Inverse-map radial factor: output pixel at radius r samples the source at
-    # ``(1 - k*rho^2)`` times its radius. For k > 0 peripheral content is
-    # therefore drawn further out (pincushion); k < 0 pulls it in (barrel).
-    grad_factor = (1.0 - float(gradient_strength) * rho_sq).astype(np.float32)
+    # A monotonic positive-strength inverse map, preserving the specified
+    # fractional corner displacement. Its radial derivative is strictly
+    # positive, unlike the cubic map which folds for strengths above 1/3.
+    k = float(gradient_strength)
+    if k > 0:
+        coefficient = (1.0 - k) ** -2 - 1.0
+        grad_factor = 1.0 / np.sqrt(1.0 + coefficient * rho_sq)
+    else:
+        # Negative strength is already monotonic with the original cubic map.
+        grad_factor = 1.0 - k * rho_sq
+    grad_factor = grad_factor.astype(np.float32)
     base0 = c0 + grad_factor * rel0
     base1 = c1 + grad_factor * rel1
 
@@ -1198,6 +1210,12 @@ def add_gibbs_ringing(
     # along each in-plane axis. The hard edge is what generates the ringing.
     keep0 = max(1, int(round(width * (1.0 - 2.0 * truncation))))
     keep1 = max(1, int(round(height * (1.0 - 2.0 * truncation))))
+    # An even, truncated band would retain only one of a conjugate pair.
+    # Keep an odd number centred at DC (or the entire axis, including Nyquist).
+    if keep0 < width and keep0 % 2 == 0:
+        keep0 -= 1
+    if keep1 < height and keep1 % 2 == 0:
+        keep1 -= 1
     mask = np.zeros((width, height), dtype=np.float32)
     # After fftshift the DC term sits at index n // 2, so centre the kept band
     # there. (n - keep) // 2 is one bin low when n is even and keep is odd, and

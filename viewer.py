@@ -7,7 +7,7 @@ import bpy
 import numpy as np
 
 from .tumour_score import sample_dose
-from .tumour_tools import load_case, study_path, read_preview
+from .tumour_tools import load_case, study_path, read_preview, selected_file
 
 # Horizontal, vertical, scroll axis, flip vertical for display from below.
 PLANES = ((0, 1, 2, True), (1, 2, 0, False), (0, 2, 1, False))
@@ -18,6 +18,7 @@ LABELS = (
     "3D    Tissue + tumour",
 )
 HANDLE = None
+ACTIVE_VIEW = None
 
 
 def load_volumes(p):
@@ -31,14 +32,13 @@ def load_volumes(p):
     pet = json.loads(str(data.get("pet_settings", "{}")))
     data["unit"] = pet.get("units", "CNTS")
     folder = path.parent
-    import pydicom
-
     if (folder / "observations.npz").exists():
         data.update(read_preview(folder, data))
     else:
         for key in ("CT", "MR", "PT"):
             slices = []
             for i, file in enumerate(sorted((folder / "images" / key).glob("*.dcm"))):
+                import pydicom
                 ds = pydicom.dcmread(file)
                 factor = pet.get("binning", 1) if key == "PT" else 1
                 expected = data["origin_mm"] + (factor - 1) * spacing / 2 + [0, 0, i * spacing * factor]
@@ -66,7 +66,8 @@ def load_volumes(p):
             raise ValueError("PET binning mismatch")
         data["PT"] = data["PT"][np.ix_(*(np.arange(n) // factor for n in shape))]
     if p.bio_dose:
-        ds = pydicom.dcmread(bpy.path.abspath(p.bio_dose))
+        import pydicom
+        ds = pydicom.dcmread(selected_file(p.bio_dose, "an RT Dose file"))
         values = np.empty(np.prod(shape))
         for start in range(0, values.size, 65536):
             part = values[start : start + 65536]
@@ -76,7 +77,8 @@ def load_volumes(p):
             raise ValueError("Dose does not overlap phantom")
         data["dose"] = values.reshape(shape)
     if p.view_plan != "OFF":
-        report = Path(bpy.path.abspath(p.report_a if p.view_plan == "A" else p.report_b))
+        report = selected_file(p.report_a if p.view_plan == "A" else p.report_b,
+                               f"Plan {p.view_plan} report")
         meta = json.loads(report.read_text(encoding="utf-8"))
         if meta.get("frame_uid") != frame or not meta.get("research_only"):
             raise ValueError("Response frame mismatch")
@@ -84,7 +86,15 @@ def load_volumes(p):
             raise ValueError("This plan has no course fields. Choose None or score a dynamic course")
         if p.bio_dose and str(ds.SOPInstanceUID) != meta.get("dose_uid"):
             raise ValueError("Select the matching dose or disable the response overlay")
-        with np.load(report.with_suffix(".npz"), allow_pickle=False) as fields:
+        # Reports record the companion filename, which need not share their stem.
+        field_name = meta["fields"]
+        if (not isinstance(field_name, str) or not field_name or Path(field_name).name != field_name
+                or "\\" in field_name or Path(field_name).suffix.lower() != ".npz"):
+            raise ValueError("Invalid response fields filename in the report")
+        field_path = report.parent / field_name
+        if not field_path.is_file():
+            raise ValueError(f"Response fields file not found: {field_path}")
+        with np.load(field_path, allow_pickle=False) as fields:
             if str(fields["frame_uid"]) != frame:
                 raise ValueError("Treatment field frame mismatch")
             for key in ("end_density", "followup_density"):
@@ -136,13 +146,13 @@ def view_slice(data, p, cursor, index, peaks):
         if key not in data:
             continue
         raw = plane(data[key], cursor, index)
-        maximum = (p.view_max if key == p.view_layer else 0) or peaks[key] or 1
+        maximum = (p.view_max if key == p.view_layer else 0) or (1000 if key == "CT" else peaks[key] or 1)
         valid = np.isfinite(raw)
-        t = np.clip(np.nan_to_num(raw) / maximum, 0, 1)
-        colour = heat(t)
-        if key in ("MR", "CT"):
-            t = np.clip((raw + 1000) / 2000, 0, 1) if key == "CT" else t
-            colour = np.repeat(t[..., None], 3, axis=-1)
+        if key == "CT":
+            t = np.clip((np.nan_to_num(raw) + 1000) / (maximum + 1000), 0, 1)
+        else:
+            t = np.clip(np.nan_to_num(raw) / maximum, 0, 1)
+        colour = np.repeat(t[..., None], 3, axis=-1) if key in ("MR", "CT") else heat(t)
         alpha = (p.view_opacity * valid * (t > 0))[..., None]
         rgb = rgb * (1 - alpha) + colour * alpha
     if p.view_contours and "dose" in data:
@@ -213,10 +223,42 @@ def readout(data, cursor):
 
 
 def close_view():
-    global HANDLE
-    if HANDLE is not None:
-        bpy.types.SpaceView3D.draw_handler_remove(HANDLE, "WINDOW")
-        HANDLE = None
+    global HANDLE, ACTIVE_VIEW
+    handle, HANDLE = HANDLE, None
+    owner, ACTIVE_VIEW = ACTIVE_VIEW, None
+    if handle is not None:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(handle, "WINDOW")
+        except (ReferenceError, RuntimeError, ValueError):
+            pass  # The window or draw handler may already have been removed.
+    if owner is not None:
+        try:
+            owner.release()
+        except (ReferenceError, RuntimeError):
+            pass
+
+
+def _load_pre(_dummy):
+    close_view()
+
+
+def register_view_handlers():
+    handler = bpy.app.handlers.persistent(_load_pre)
+    if handler not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(handler)
+
+
+def unregister_view_handlers():
+    close_view()
+    if _load_pre in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(_load_pre)
+
+
+def viewer_dimensions(area, region, overlap):
+    # A non-overlap Window region already excludes the toolbars and sidebar.
+    x0 = max([0] + [r.width for r in area.regions if r.type == "TOOLS"]) if overlap else 0
+    sidebar = sum(r.width for r in area.regions if r.type == "UI") if overlap else 0
+    return x0, max(80, region.width - sidebar - x0), region.height
 
 
 def texture(rgb):
@@ -250,9 +292,11 @@ class DICOMATOR_OT_viewer(bpy.types.Operator):
         return self.invoke(context, None)
 
     def invoke(self, context, event):
-        global HANDLE
+        global HANDLE, ACTIVE_VIEW
         if HANDLE is not None:
             close_view()
+            if context.area:
+                context.area.tag_redraw()
             return {"FINISHED"}
         p = context.scene.dicomator_props
         try:
@@ -269,6 +313,9 @@ class DICOMATOR_OT_viewer(bpy.types.Operator):
             self.area = context.area
             self.region = next(r for r in self.area.regions if r.type == "WINDOW")
             self.scene = context.scene
+            self.window = context.window
+            self.wm = context.window_manager
+            self.timer = None
             self.boxes = []
             self.cache_key = None
             self.angle = None
@@ -279,11 +326,17 @@ class DICOMATOR_OT_viewer(bpy.types.Operator):
             self.update_point(p)
             HANDLE = bpy.types.SpaceView3D.draw_handler_add(self._draw_view, (), "WINDOW", "POST_PIXEL")
             self.token = HANDLE
-            context.window_manager.modal_handler_add(self)
+            ACTIVE_VIEW = self
+            # Periodic modal events detect an area that changes type or vanishes
+            # even if the pointer is no longer moving in that area.
+            self.timer = self.wm.event_timer_add(0.25, window=self.window)
+            if not self.wm.modal_handler_add(self):
+                raise RuntimeError("Blender could not register the linked viewer")
             self.area.tag_redraw()
             return {"RUNNING_MODAL"}
         except Exception as exc:
             close_view()
+            self.release()
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
 
@@ -294,10 +347,36 @@ class DICOMATOR_OT_viewer(bpy.types.Operator):
             p.view_readout = readout(self.data, cursor)
             self.area.tag_redraw()
 
-    def _draw_view(self):
-        if bpy.context.area != self.area:
-            return
+    def area_alive(self):
         try:
+            return (self.window in list(self.wm.windows)
+                    and self.area in list(self.window.screen.areas)
+                    and self.area.type == "VIEW_3D"
+                    and self.region in list(self.area.regions))
+        except (ReferenceError, AttributeError, RuntimeError):
+            return False
+
+    def release(self):
+        timer, self.timer = getattr(self, "timer", None), None
+        if timer is not None:
+            try:
+                self.wm.event_timer_remove(timer)
+            except (ReferenceError, RuntimeError, ValueError):
+                pass
+        try:
+            if self.area_alive():
+                self.area.tag_redraw()
+        except (ReferenceError, RuntimeError):
+            pass
+        for name in ("data", "slices", "volume", "background", "line", "legend", "peaks",
+                     "area", "region", "scene", "window", "wm"):
+            if hasattr(self, name):
+                setattr(self, name, None)
+
+    def _draw_view(self):
+        try:
+            if HANDLE is not self.token or not self.area_alive() or bpy.context.area != self.area:
+                return
             self.draw_frames(self.scene.dicomator_props)
         except Exception as exc:
             self.failure = str(exc) or "Cannot draw viewer"
@@ -306,9 +385,8 @@ class DICOMATOR_OT_viewer(bpy.types.Operator):
         from gpu_extras.presets import draw_texture_2d
 
         region = self.region
-        x0 = max([0] + [r.width for r in self.area.regions if r.type == "TOOLS"])
-        sidebar = sum(r.width for r in self.area.regions if r.type == "UI")
-        w, h = max(80, region.width - sidebar - x0), region.height
+        overlap = bpy.context.preferences.system.use_region_overlap
+        x0, w, h = viewer_dimensions(self.area, region, overlap)
         if self.background is None:
             self.background = texture(np.full((2, 2, 3), [0.025, 0.045, 0.072]))
         draw_texture_2d(self.background, (x0, 0), w, h)
@@ -354,6 +432,8 @@ class DICOMATOR_OT_viewer(bpy.types.Operator):
                 title(left + width - 82, bottom + height - 20, f"{cursor[axis] + 1} / {self.shape[axis]}")
         layer = p.view_layer
         detail = "Off" if layer == "NONE" else f"{layer}  0 to {p.view_max or self.peaks.get(layer, 0):.3g}"
+        if layer == "CT":
+            detail = f"CT  -1000 to {p.view_max or 1000:.3g} HU"
         if layer != "NONE" and layer not in self.data:
             detail = layer + " unavailable"
         if layer == "PT":
@@ -376,11 +456,21 @@ class DICOMATOR_OT_viewer(bpy.types.Operator):
     def cancel(self, context):
         if HANDLE is self.token:
             close_view()
-        if context.area:
-            context.area.tag_redraw()
+        try:
+            if context.area:
+                context.area.tag_redraw()
+        except (ReferenceError, RuntimeError):
+            pass
 
     def modal(self, context, event):
-        if HANDLE is not self.token or context.scene != self.scene or self.area not in list(context.screen.areas):
+        if HANDLE is not self.token or not self.area_alive():
+            self.cancel(context)
+            return {"CANCELLED"}
+        try:
+            if context.scene != self.scene:
+                self.cancel(context)
+                return {"CANCELLED"}
+        except (ReferenceError, RuntimeError):
             self.cancel(context)
             return {"CANCELLED"}
         p = self.scene.dicomator_props
@@ -393,6 +483,8 @@ class DICOMATOR_OT_viewer(bpy.types.Operator):
                 self.report({"ERROR"}, self.failure)
             self.cancel(context)
             return {"FINISHED"}
+        if event.type == "TIMER":
+            return {"PASS_THROUGH"}
         self.update_point(p)
         mx, my = event.mouse_x - self.region.x, event.mouse_y - self.region.y
         if event.type == "LEFTMOUSE" and event.value == "RELEASE":

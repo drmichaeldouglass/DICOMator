@@ -185,6 +185,9 @@ def _draw_export_action(layout: bpy.types.UILayout, context: Context) -> None:
     if not export_dir or not export_dir.strip():
         layout.label(text="Choose an export folder", icon='FILE_FOLDER')
         return
+    if os.path.islink(export_dir):
+        layout.label(text="Choose a real folder, not a symbolic link", icon='ERROR')
+        return
     if os.path.exists(export_dir) and not os.path.isdir(export_dir):
         layout.label(text="Export path must be a folder", icon='ERROR')
         return

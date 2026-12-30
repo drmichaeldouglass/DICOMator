@@ -553,7 +553,7 @@ The data can be imported into a treatment planning system for research, teaching
   - The **Artifacts** sub-panel sits under **Export** and is shown in Advanced or Research mode while **Image** output is enabled; artifacts never reach the DRR, RT Dose, or RT Structure outputs
   - CT applies, in order: projection-domain metal streaks (Radon forward/back-projection with photon starvation and beam hardening), detector-channel rings, partial volume (scanner point-spread, applied after the streaks so blurring cannot hide a small implant from the metal detection), motion blur, Gaussian noise, and quantum (Poisson) noise
   - Settings for the other modality (for example an MR bias field while exporting CT) stay stored but are not applied and do not count towards the memory estimate
-  - MRI applies, in order: motion blur, geometric distortion (gradient non-linearity and B0 off-resonance, with signal-conserving intensity pile-up), Gibbs/truncation ringing, coil-shaped bias-field shading, and Rician noise, after which the magnitude volume is clamped to non-negative values
+  - MRI applies, in order: motion blur, geometric distortion (monotonic radial gradient non-linearity that retains the specified corner displacement, and B0 off-resonance with signal-conserving intensity pile-up), Gibbs/truncation ringing with a conjugate-symmetric central k-space mask, coil-shaped bias-field shading, and Rician noise, after which the magnitude volume is clamped to non-negative values.
   - The single **Gaussian** noise toggle switches to Rician noise for the MR modalities, reusing the entered value as the per-channel standard deviation
   - A stored artifact seed makes repeated exports reproducible. Each artifact draws from its own random stream, so switching one artifact on or off never changes another's pattern; every 4D phase gets a deterministic sub-seed, except detector rings, which are a scanner property and stay identical across phases
 - **Patient and orientation metadata**
@@ -780,3 +780,20 @@ Every enabled output is written as its own DICOM series inside a single study:
 ## License
 
 This project is released under the GNU General Public License v3.0 or later, as required for add-ons distributed on the official Blender Extensions platform. See [LICENSE](LICENSE) for details. The bundled pydicom wheel retains its upstream MIT license.
+
+### Export robustness and numerical accuracy
+
+The DICOM export operator runs synchronously under `blender --background`
+(no interactive modal timer). Choose a new or empty real export directory;
+directory symlinks are rejected before voxelization. A completed staged
+export is retained and its path reported if publishing to the final folder
+fails. Individual RT Plan/RT Dose files are staged together before saving.
+
+The ray caster merges overlapping voxel intervals within each shell so a
+single mesh contributes dose once per voxel. The tumour model includes local
+vascular support in its recruitment stencil and tolerates numerical roundoff
+at the hypoxia-duration threshold. Previously generated research cases and
+artifacts should be regenerated when comparing results across versions.
+
+For classic single-frame 4D DICOM instances, temporal phase identifiers are
+written without the Enhanced multi-frame Temporal Position Index attribute.
