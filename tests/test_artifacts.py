@@ -171,11 +171,33 @@ def test_golden_seed_regressions():
     # B0 field of the distortion deliberately changed to one physical
     # correlation length on every axis (a 6-slice stack used to vary as fast
     # across 6 slices as across the whole slice). Their legacy captures remain
-    # in the archive for history but are not compared.
+    # in the archive for history but are not compared. The Gibbs capture was
+    # refreshed after correcting the conjugate-symmetric k-space mask and is
+    # independently checked against an unshifted per-slice FFT below.
     for key, actual in outputs.items():
         if key in {"motion", "distortion"}:
             continue
         assert np.array_equal(actual, golden[key]), f"golden mismatch for {key!r}"
+
+
+def test_gibbs_matches_independent_symmetric_fourier_reference():
+    """Verify the golden case independently of the batched, shifted FFT path."""
+    volume = _golden_inputs()
+    # For 25% edge truncation on 24 x 20, the symmetric retained bands are
+    # 11 x 9 bins: -5 through +5 and -4 through +4, including DC.
+    kx = np.rint(np.fft.fftfreq(24) * 24).astype(int)
+    ky = np.rint(np.fft.fftfreq(20) * 20).astype(int)
+    mask = (np.abs(kx[:, None]) <= 5) & (np.abs(ky[None, :]) <= 4)
+    reference = np.empty_like(volume)
+    for z in range(volume.shape[2]):
+        image = volume[:, :, z].astype(np.float64)
+        truncated = np.fft.ifft2(np.fft.fft2(image) * mask)
+        np.testing.assert_allclose(truncated.imag, 0.0, atol=1e-9)
+        reference[:, :, z] = np.rint(
+            0.3 * image + 0.7 * np.abs(truncated.real)
+        ).astype(volume.dtype)
+    actual = artifacts.add_gibbs_ringing(volume, strength=0.7, truncation=0.25)
+    np.testing.assert_array_equal(actual, reference)
 
 
 def test_bilinear_remap_preserves_last_row_and_column():
