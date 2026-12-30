@@ -522,7 +522,9 @@ def _prepare_atomic_output_directory(output_dir: str) -> tuple[str, str]:
     final_output_dir = os.path.abspath(output_dir)
     output_parent = os.path.dirname(final_output_dir)
     os.makedirs(output_parent, exist_ok=True)
-    if os.path.exists(final_output_dir):
+    if os.path.islink(final_output_dir):
+        raise ValueError("Choose a real export directory, not a symbolic link")
+    if os.path.lexists(final_output_dir):
         if not os.path.isdir(final_output_dir):
             raise ValueError("export path exists and is not a directory")
         if os.listdir(final_output_dir):
@@ -558,6 +560,8 @@ def _finalize_atomic_output_directory(
     if not commit:
         shutil.rmtree(staging_dir)
         return
+    if os.path.islink(final_output_dir):
+        raise ValueError("Export destination became a symbolic link")
     if os.path.isdir(final_output_dir):
         os.rmdir(final_output_dir)
     os.replace(staging_dir, final_output_dir)
@@ -762,6 +766,9 @@ def _export_images_iter(
     """
     config = phase.config
     is_mr = config['dicom_modality'] == "MR"
+    if is_mr and not config['export_image_series'] and config['export_drr']:
+        yield from _write_drr_iter(phase, None, None, start, start + span)
+        return None
     messages: list[str] = []
     grid, origin, _size = yield from _run_subtask(
         phase.voxelize_iter(
@@ -835,7 +842,7 @@ def _write_image_series_iter(
 
 
 def _write_drr_iter(
-    phase: _PhaseExport, hu_volume: np.ndarray | None, origin: Vector, start: float, end: float,
+    phase: _PhaseExport, hu_volume: np.ndarray | None, origin: Vector | None, start: float, end: float,
 ) -> Generator[float, None, None]:
     """Project the CT numbers through the scene camera and write the DRR.
 
@@ -845,10 +852,12 @@ def _write_drr_iter(
     config, props = phase.config, phase.props
     if hu_volume is None:
         middle = start + (end - start) * 0.5
-        hu_volume, _origin, _size = yield from _run_subtask(
+        messages: list[str] = []
+        hu_volume, origin, _size = yield from _run_subtask(
             phase.voxelize_iter(
                 voxelize_objects_to_hu_iter,
                 config['ct_objects'],
+                messages,
                 background_value=AIR_DENSITY,
                 value_for_object=_drr_hu_for_mr_export,
                 use_object_priority=ui_feature_visible(props, UI_FEATURE_OBJECT_PRIORITY),
@@ -856,6 +865,7 @@ def _write_drr_iter(
             start,
             middle,
         )
+        phase.warn(messages)
         start = middle
     projection, metadata = yield from _run_subtask(
         generate_drr_from_hu_volume_iter(
@@ -964,6 +974,9 @@ def _phase_camera(context: bpy.types.Context, depsgraph, frame: int, warn_once) 
     if camera_error:
         raise _ExportError(f"Frame {frame}: {camera_error}")
     camera = camera.evaluated_get(depsgraph)
+    camera_error = drr_camera_error(camera)
+    if camera_error:
+        raise _ExportError(f"Frame {frame}: {camera_error}")
     if camera.data.type == 'PERSP':
         warn_once("Perspective DRRs omit patient-space geometry")
     return camera
@@ -1043,6 +1056,7 @@ class DICOMATOR_OT_export_dicom(Operator):
     _job = None
     _staging_dir = None
     _final_output_dir = None
+    _synchronous = False
     # Class-level flag: only one modal export may run at a time.
     _running = False
 
@@ -1237,11 +1251,17 @@ class DICOMATOR_OT_export_dicom(Operator):
         self._staging_dir = staging_dir
         self._final_output_dir = final_output_dir
         window_manager = context.window_manager
+        DICOMATOR_OT_export_dicom._running = True
+        self._synchronous = bool(getattr(getattr(bpy, "app", None), "background", False)
+                                 or getattr(context, "window", None) is None)
+        if self._synchronous:
+            return self._drain(context, float("inf"))
         try:
             window_manager.progress_begin(0, 1)
             context.workspace.status_text_set("DICOMator: exporting... (ESC to cancel)")
             self._timer = window_manager.event_timer_add(0.02, window=context.window)
-            window_manager.modal_handler_add(self)
+            if not window_manager.modal_handler_add(self):
+                raise RuntimeError("Blender could not register the modal export handler")
         except Exception as exc:
             finish_error = self._finish(context, commit=False)
             message = f"Cannot start background export: {exc}"
@@ -1249,7 +1269,6 @@ class DICOMATOR_OT_export_dicom(Operator):
                 message += f"; {finish_error}"
             self.report({'ERROR'}, message)
             return {'CANCELLED'}
-        DICOMATOR_OT_export_dicom._running = True
         return {'RUNNING_MODAL'}
 
     def modal(self, context: bpy.types.Context, event: bpy.types.Event):  # pragma: no cover - Blender runtime
@@ -1263,16 +1282,23 @@ class DICOMATOR_OT_export_dicom(Operator):
         if event.type != 'TIMER':
             return {'RUNNING_MODAL'}
 
-        deadline = time.monotonic() + _MODAL_TIME_BUDGET_S
+        return self._drain(context, time.monotonic() + _MODAL_TIME_BUDGET_S)
+
+    def _drain(self, context, deadline: float):
         progress = None
         try:
             while time.monotonic() < deadline:
                 progress = next(self._job)
+            if progress is not None and not self._synchronous:
+                context.window_manager.progress_update(float(progress))
         except StopIteration as stop:
             outcome = stop.value or {}
             if 'error' in outcome:
-                self._finish(context, commit=False)
-                self.report({'ERROR'}, outcome['error'])
+                finish_error = self._finish(context, commit=False)
+                message = outcome['error']
+                if finish_error:
+                    message += f"; {finish_error}"
+                self.report({'ERROR'}, message)
                 return {'CANCELLED'}
             finish_error = self._finish(context, commit=True)
             if finish_error:
@@ -1281,12 +1307,13 @@ class DICOMATOR_OT_export_dicom(Operator):
             self.report({'INFO'}, outcome.get('success', "DICOM export complete"))
             return {'FINISHED'}
         except Exception as exc:
-            self._finish(context, commit=False)
-            self.report({'ERROR'}, f"Export failed: {exc}")
+            finish_error = self._finish(context, commit=False)
+            message = f"Export failed: {exc}"
+            if finish_error:
+                message += f"; {finish_error}"
+            self.report({'ERROR'}, message)
             return {'CANCELLED'}
 
-        if progress is not None:
-            context.window_manager.progress_update(float(progress))
         return {'RUNNING_MODAL'}
 
     def cancel(self, context: bpy.types.Context) -> None:  # pragma: no cover - Blender runtime
@@ -1345,19 +1372,26 @@ class DICOMATOR_OT_export_dicom(Operator):
         except Exception as exc:
             errors.append(f"output cleanup: {exc}")
             if staging_dir and os.path.isdir(staging_dir):
-                try:
-                    shutil.rmtree(staging_dir)
-                except Exception as cleanup_exc:
-                    errors.append(f"staging cleanup: {cleanup_exc}")
+                if commit and len(errors) == 1:
+                    # The export is complete but publishing failed (e.g. a
+                    # competing writer populated the destination). Preserve it.
+                    errors.append(f"Complete export retained at {staging_dir}")
+                else:
+                    try:
+                        shutil.rmtree(staging_dir)
+                    except Exception as cleanup_exc:
+                        errors.append(f"staging cleanup: {cleanup_exc}")
         finally:
-            try:
-                context.workspace.status_text_set(None)
-            except Exception as exc:
-                errors.append(f"status cleanup: {exc}")
-            try:
-                window_manager.progress_end()
-            except Exception as exc:
-                errors.append(f"progress cleanup: {exc}")
+            if not self._synchronous:
+                try:
+                    context.workspace.status_text_set(None)
+                except Exception as exc:
+                    errors.append(f"status cleanup: {exc}")
+                try:
+                    window_manager.progress_end()
+                except Exception as exc:
+                    errors.append(f"progress cleanup: {exc}")
+            self._synchronous = False
         return f"Could not finalize DICOM export: {'; '.join(errors)}" if errors else None
 
     def _export_job(self, context: bpy.types.Context, config: dict) -> Generator[float, None, dict[str, str]]:

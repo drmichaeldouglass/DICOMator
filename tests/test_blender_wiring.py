@@ -240,6 +240,7 @@ def test_reload_order_follows_intra_package_imports():
             order = [element.value for element in node.iter.elts]
             break
     assert order, "reload tuple not found in __init__.py"
+    assert "dicom_common" in order
 
     for position, module in enumerate(order):
         source = ast.parse((ROOT / f"{module}.py").read_text())
@@ -254,5 +255,7 @@ def test_reload_order_follows_intra_package_imports():
             if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module is None
             for alias in node.names
         }
-        for dependency in dependencies & set(order):
+        local_dependencies = {dep for dep in dependencies if (ROOT / f'{dep}.py').is_file()}
+        assert local_dependencies <= set(order), f'{module} has missing reload dependencies'
+        for dependency in local_dependencies:
             assert order.index(dependency) < position, f"{module} is reloaded before {dependency}"

@@ -25,7 +25,24 @@ def drr_camera_error(camera_obj: bpy.types.Object | None) -> str | None:
         return "Set an active scene camera for DRR export"
     if camera_obj.data.type not in {'ORTHO', 'PERSP'}:
         return "DRR export requires an orthographic or perspective camera"
+    matrix = getattr(camera_obj, "matrix_world", None)
+    if matrix is not None:
+        try:
+            _camera_rotation(matrix)
+        except ValueError as exc:
+            return str(exc)
     return None
+
+
+def _camera_rotation(matrix) -> np.ndarray:
+    rotation = np.array(matrix.to_3x3(), dtype=np.float64)
+    lengths = np.linalg.norm(rotation, axis=0)
+    if not np.isfinite(rotation).all() or np.any(lengths <= 1e-12):
+        raise ValueError("DRR camera transform has zero scale or non-finite values")
+    rotation /= lengths
+    if not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-5, rtol=0):
+        raise ValueError("DRR camera transform is sheared; remove camera or parent shear")
+    return rotation
 
 
 def resolve_drr_detector_size(scene: bpy.types.Scene, resolution_scale: float = 1.0) -> tuple[int, int]:
@@ -309,8 +326,7 @@ def generate_drr_from_hu_volume_iter(
     # what it sees. Normalizing the columns strips that scale (uniform or not)
     # and leaves the pure rotation, so the DRR frames exactly what the camera
     # view and a render show.
-    rotation_m = np.array(camera_matrix.to_3x3(), dtype=np.float64)
-    rotation_m /= np.maximum(np.linalg.norm(rotation_m, axis=0, keepdims=True), 1e-12)
+    rotation_m = _camera_rotation(camera_matrix)
 
     local_bottom_left_m = np.array(bottom_left, dtype=np.float64)
     local_bottom_right_m = np.array(bottom_right, dtype=np.float64)
